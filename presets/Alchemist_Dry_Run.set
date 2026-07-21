@@ -1,0 +1,18 @@
+; AlchemistEA - dry-run preset: full sizing + broker validation, requests
+; logged, nothing sent. The recommended FIRST deployment mode.
+OperatingMode=2
+MagicNumber=26071905
+LogLevel=3
+WriteCSVLog=true
+WriteStateTransitionLog=true
+WriteRejectedSetupLog=true
+RiskPercent=0.50
+MaximumAllowedRiskPercent=1.0
+SkipIfMinimumLotExceedsRisk=true
+UseIDMConfirmation=true
+UseAsiaRange=false
+UseQuarterlyTheory=false
+UseSMT=false
+UseTrendlineKey=false
+UseTSFilter=false
+ShowPanel=true

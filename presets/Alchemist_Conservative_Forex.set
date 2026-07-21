@@ -1,0 +1,35 @@
+; AlchemistEA - conservative forex preset (EURUSD/GBPUSD-class symbols)
+; Enum values are integers: OperatingMode 0=AUTOTRADE 1=SIGNAL_ONLY 2=DRY_RUN 3=VISUAL
+OperatingMode=0
+MagicNumber=26071901
+BiasTimeframe=16385
+POITimeframe=16385
+ConfirmationTimeframe=15
+EntryTimeframe=5
+RiskMode=0
+RiskPercent=0.50
+MaximumAllowedRiskPercent=1.0
+SkipIfMinimumLotExceedsRisk=true
+TargetRiskReward=2.0
+MinimumAcceptedRR=1.5
+PartialTakeProfitEnabled=false
+UseIDMConfirmation=true
+RequireDisplacementForBOS=true
+MinimumDisplacementBodyATR=0.5
+SweepReclaimRequired=true
+MaximumSpreadAsFractionOfStop=0.25
+MaximumTradesPerDay=2
+MaximumTradesPerSession=1
+MaximumConsecutiveLosses=3
+DailyLossLimitPercent=2.0
+WeeklyLossLimitPercent=4.0
+MaximumEquityDrawdownPercent=10.0
+MaximumOpenRiskPercent=1.0
+UseBreakEven=true
+BreakEvenTriggerRR=1.0
+TrailingMode=0
+UseAsiaRange=false
+UseQuarterlyTheory=false
+UseSMT=false
+UseTrendlineKey=false
+UseTSFilter=false

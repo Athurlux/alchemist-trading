@@ -1,0 +1,33 @@
+; AlchemistEA - small-account preset (~$10-$100).
+; Risk is NOT raised to force trades: if the broker minimum lot exceeds the
+; monetary risk, the trade is skipped and logged (MINIMUM_LOT_EXCEEDS_RISK).
+OperatingMode=0
+MagicNumber=26071902
+RiskMode=0
+RiskPercent=0.50
+MaximumAllowedRiskPercent=0.75
+SkipIfMinimumLotExceedsRisk=true
+MaximumRiskOvershootPercent=5.0
+TargetRiskReward=2.0
+MinimumAcceptedRR=1.5
+PartialTakeProfitEnabled=false
+AllowMultiplePositions=false
+MaximumPositionsPerSymbol=1
+MaximumPositionsOverall=1
+MaximumTradesPerDay=1
+MaximumTradesPerSession=1
+MaximumConsecutiveLosses=2
+DailyLossLimitPercent=1.5
+WeeklyLossLimitPercent=3.0
+MaximumEquityDrawdownPercent=8.0
+MaximumOpenRiskPercent=0.75
+MaximumSpreadAsFractionOfStop=0.20
+MinimumFreeMarginAfterTradePercent=60
+UseBreakEven=true
+BreakEvenTriggerRR=1.0
+TrailingMode=0
+UseAsiaRange=false
+UseQuarterlyTheory=false
+UseSMT=false
+UseTrendlineKey=false
+UseTSFilter=false

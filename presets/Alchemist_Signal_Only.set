@@ -1,0 +1,17 @@
+; AlchemistEA - signal-only preset: full detection, alerts, no orders.
+OperatingMode=1
+MagicNumber=26071904
+AlertsTerminal=true
+AlertsPush=true
+RiskPercent=0.50
+UseIDMConfirmation=true
+UseAsiaRange=false
+UseQuarterlyTheory=false
+UseSMT=false
+UseTrendlineKey=false
+UseTSFilter=false
+ShowPanel=true
+DrawPOI=true
+DrawStructure=true
+DrawLiquidity=true
+DrawEntrySLTP=true

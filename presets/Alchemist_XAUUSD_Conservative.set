@@ -1,0 +1,32 @@
+; AlchemistEA - XAUUSD conservative preset.
+; Gold: wider structures, larger point counts, spread guarded relative to stop.
+OperatingMode=0
+MagicNumber=26071903
+RiskMode=0
+RiskPercent=0.50
+MaximumAllowedRiskPercent=1.0
+SkipIfMinimumLotExceedsRisk=true
+TargetRiskReward=2.0
+MinimumAcceptedRR=1.5
+MinimumSwingDistanceATR=0.6
+MinimumDisplacementBodyATR=0.5
+LiquiditySweepMinimumPoints=50
+LiquiditySweepMaximumDistanceFromPOI=5000
+EqualLevelTolerancePoints=150
+OCLBandPoints=150
+BreakRetestTolerancePoints=150
+StopBufferPoints=100
+POIInvalidationBuffer=150
+MaximumEntryDistancePoints=1500
+MaximumSpreadAsFractionOfStop=0.20
+MaximumTradesPerDay=2
+MaximumTradesPerSession=1
+DailyLossLimitPercent=2.0
+WeeklyLossLimitPercent=4.0
+MaximumEquityDrawdownPercent=10.0
+UseAsiaRange=false
+UseQuarterlyTheory=false
+UseSMT=false
+SMTCompanionSymbol=XAGUSD
+UseTrendlineKey=false
+UseTSFilter=false
