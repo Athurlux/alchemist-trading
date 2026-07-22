@@ -1,0 +1,33 @@
+; AlchemistEA v2 - LEGACY SNIPER preset.
+; Reproduces v1 behaviour: the intraday engine is fully disabled, the
+; original H1 POI -> sweep -> shift -> IDM sequence is the only trade
+; source, and every v1 conservative default/protection stays in force.
+OperatingMode=2
+MagicNumber=26071901
+LogLevel=3
+WriteCSVLog=true
+WriteStateTransitionLog=true
+WriteRejectedSetupLog=true
+EnableIntradayEngine=false
+AllowCounterTrendTrading=false
+RiskMode=0
+RiskPercent=0.50
+MaximumAllowedRiskPercent=1.0
+SkipIfMinimumLotExceedsRisk=true
+SniperRiskMultiplier=1.0
+TargetRiskReward=2.0
+MinimumAcceptedRR=1.5
+UseIDMConfirmation=true
+MaximumTradesPerDay=2
+MaximumTradesPerSession=1
+MaximumConsecutiveLosses=3
+DailyLossLimitPercent=2.0
+WeeklyLossLimitPercent=4.0
+MaximumEquityDrawdownPercent=10.0
+MaximumOpenRiskPercent=1.0
+UseAsiaRange=false
+UseQuarterlyTheory=false
+UseSMT=false
+UseTrendlineKey=false
+UseTSFilter=false
+ShowPanel=true

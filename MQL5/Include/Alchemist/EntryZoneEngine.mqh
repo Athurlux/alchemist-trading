@@ -34,7 +34,9 @@ private:
 
    EntryZone         m_zone;
 
-   // engulfing check: does candle B engulf candle A?
+public:
+   // engulfing check: does candle B engulf candle A? (public static: the
+   // V2 intraday engine reuses this exact deterministic definition)
    static bool       Engulfs(const MqlRates &a, const MqlRates &b, const ENUM_ENGULFING_MODE mode)
      {
       if(mode == ENGULF_BODY)
@@ -46,7 +48,6 @@ private:
       return (b.high >= a.high && b.low <= a.low);
      }
 
-public:
                      CEntryZoneEngine(void) : m_md(NULL), m_log(NULL),
                                               m_mode(EZ_BEST_CONFLUENCE),
                                               m_use_ocl(true), m_use_rbs_sbr(true),

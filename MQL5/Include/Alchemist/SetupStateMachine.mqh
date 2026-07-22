@@ -82,6 +82,11 @@ private:
    ulong             m_position_ticket;
    ENUM_REJECT_CODE  m_last_reject;
    string            m_last_reject_detail;
+   datetime          m_last_reject_time;       // V2: dashboard blocker tracking
+   ENUM_SETUP_STATE  m_last_reject_state;
+   ENUM_REJECT_CODE  m_prev_reject;            // V2: reject before the current one
+   string            m_prev_reject_detail;
+   datetime          m_prev_reject_time;
 
    void              Go(const ENUM_SETUP_STATE next, const string reason)
      {
@@ -142,7 +147,10 @@ public:
                                                 m_state_entered(0), m_bars_in_state(0),
                                                 m_cooldown_left(0),
                                                 m_order_ticket(0), m_position_ticket(0),
-                                                m_last_reject(REJ_NONE), m_last_reject_detail("")
+                                                m_last_reject(REJ_NONE), m_last_reject_detail(""),
+                                                m_last_reject_time(0), m_last_reject_state(ST_IDLE),
+                                                m_prev_reject(REJ_NONE), m_prev_reject_detail(""),
+                                                m_prev_reject_time(0)
      {
       m_setup_poi.active = false;
       m_setup_sweep.valid = false;
@@ -229,9 +237,46 @@ public:
 
    void              NoteReject(const ENUM_REJECT_CODE code, const string detail)
      {
+      // roll the previous reject only when the blocker actually changed,
+      // so the dashboard can show "current blocker" vs "previous reject"
+      if(m_last_reject != REJ_NONE &&
+         (m_last_reject != code || m_last_reject_state != m_state))
+        {
+         m_prev_reject        = m_last_reject;
+         m_prev_reject_detail = m_last_reject_detail;
+         m_prev_reject_time   = m_last_reject_time;
+        }
       m_last_reject        = code;
       m_last_reject_detail = detail;
+      m_last_reject_time   = TimeCurrent();
+      m_last_reject_state  = m_state;
       if(m_log != NULL) m_log.Rejection(m_setup_id == "" ? "-" : m_setup_id, code, detail);
+     }
+
+   // V2 dashboard: the last reject counts as the CURRENT blocker only when
+   // it was raised in the current state after entering it. Older rejects
+   // are history, not the reason nothing is happening now.
+   bool              CurrentBlocker(ENUM_REJECT_CODE &code, string &detail) const
+     {
+      if(m_last_reject == REJ_NONE) return false;
+      if(m_last_reject_state != m_state) return false;
+      if(m_last_reject_time < m_state_entered) return false;
+      code   = m_last_reject;
+      detail = m_last_reject_detail;
+      return true;
+     }
+   ENUM_REJECT_CODE  PreviousReject(void) const       { return m_prev_reject; }
+   string            PreviousRejectDetail(void) const { return m_prev_reject_detail; }
+   datetime          PreviousRejectTime(void) const   { return m_prev_reject_time; }
+   datetime          LastRejectTime(void) const       { return m_last_reject_time; }
+
+   // V2 router support: is a Sniper setup far enough along that an
+   // overlapping same-direction intraday candidate would duplicate it?
+   bool              CommitmentActive(void) const
+     {
+      return (m_state == ST_ENTRY_READY || m_state == ST_ORDER_SUBMITTED ||
+              m_state == ST_POSITION_OPEN || m_state == ST_POSITION_MANAGEMENT ||
+              m_state == ST_WAITING_FOR_ENTRY_RETRACE);
      }
 
    void              Invalidate(const ENUM_REJECT_CODE code, const string reason)
@@ -422,7 +467,7 @@ public:
    // engines were updated. Returns true when an EntrySignal is ready.
    bool              OnEntryBarClosed(EntrySignal &signal)
      {
-      signal.ready = false;
+      signal.Init();
       m_bars_in_state++;
 
       //--- global maintenance ---------------------------------------
@@ -637,17 +682,40 @@ public:
          return false;
         }
 
+      signal.Init();
       signal.ready         = true;
+      signal.family        = SETUP_SNIPER;
+      signal.context       = CONTEXT_HTF_ALIGNED;  // Sniper requires HTF alignment
       signal.bullish       = m_bullish;
+      signal.source_timeframe = m_entry_tf;
+      signal.entry_timeframe  = m_entry_tf;
       signal.entry_price   = (m_entry_method == ENTRY_MARKET_AFTER_CONFIRMATION ? 0.0
                               : AlchNormalizePrice(m_symbol, entry_ref));
       signal.sl            = sl;
       signal.tp            = tp;
+      const double stop_d  = MathAbs(entry_ref - sl);
+      signal.planned_rr    = (stop_d > 0 ? MathAbs(tp - entry_ref) / stop_d : 0.0);
       signal.zone_high     = m_setup_zone.high;
       signal.zone_low      = m_setup_zone.low;
       signal.sweep_extreme = m_setup_sweep.extreme;
+      signal.zone_type     = m_setup_zone.kind;
       signal.setup_id      = m_setup_id;
+      signal.structure_time= m_setup_shift.confirm_time;
       signal.method        = m_entry_method;
+      signal.quality_percent = 100.0;              // Sniper: all mandatory stages passed
+      signal.quality_grade   = "A+";
+      signal.htf_aligned     = true;
+      signal.liquidity_sweep_present = m_setup_sweep.valid;
+      signal.idm_confirmed   = (m_require_idm && m_idm != NULL && m_idm.Enabled());
+      signal.displacement_confirmed = (m_setup_shift.displacement_body > 0);
+      signal.smt_confirmed   = (m_smt != NULL && m_smt.Enabled() &&
+                                m_smt.HasDivergence(m_bullish, m_setup_sweep.confirm_time));
+      signal.qt_confirmed    = (m_qt != NULL && m_qt.Enabled());
+      signal.created_time    = m_setup_sweep.confirm_time;
+      signal.armed_time      = TimeCurrent();
+      signal.expiry_time     = m_setup_zone.expiry;
+      signal.invalidation_price = sl;
+      signal.rationale       = "sniper sequence complete";
       return true;
      }
 

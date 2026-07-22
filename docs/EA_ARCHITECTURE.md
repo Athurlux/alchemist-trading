@@ -18,7 +18,14 @@ trading/MQL5/
     SMTEngine.mqh             companion-symbol divergence (optional)
     TrendlineEngine.mqh       Trendline Key third-touch (optional)
     EntryZoneEngine.mqh       EOB / OCL / RBS-SBR entry zones
-    SetupStateMachine.mqh     THE sequence enforcer (16 states) + SL/TP + persistence
+    SetupStateMachine.mqh     THE Sniper sequence enforcer (16 states) + SL/TP + persistence
+    IntradayOpportunityEngine.mqh  V2: RBS/SBR/OCL/EOB/sweep-reversal families (M5/M15/M30)
+    SupportResistanceEngine.mqh    V2: deterministic S/R pivot clusters
+    QMEngine.mqh              V2: Quasimodo detection [SUPPLEMENTARY V2 RULE]
+    QualityScorer.mqh         V2: normalized quality score (disabled modules = N/A)
+    SetupRouter.mqh           V2: candidate routing / conflict / supersession
+    ArmedSetupManager.mqh     V2: intraday setup lifecycle + touch execution + persistence
+    TradeJournal.mqh          V2: trade-intelligence CSV
     RiskManager.mqh           OrderCalcProfit-based sizing, skip-if-min-lot rule
     BrokerValidator.mqh       permissions, spread, stop/freeze levels, volume, margin
     ExecutionEngine.mqh       CTrade wrapper: idempotent, retcode-checked, bounded retry
@@ -27,13 +34,19 @@ trading/MQL5/
     StateStore.mqh            versioned key=value state file
     ChartRenderer.mqh         prefixed, bounded chart objects
     DashboardPanel.mqh        panel rows + control buttons
-  Scripts/AlchemistTests/     5 deterministic test scripts
+  Scripts/AlchemistTests/     15 deterministic test scripts (5 v1 + 10 v2)
 ```
 
 Note: the suggested `AlchemistConfig.mqh` was folded into the input block of the
 .mq5 plus per-engine `Configure(...)` calls — one fewer indirection layer, same
 validation coverage (all inputs validated in `OnInit`, `INIT_PARAMETERS_INCORRECT`
 on invalid combinations).
+
+V2 architecture (intraday engine, router, armed-setup manager, touch entry,
+invalidation, persistence) is documented in `V2_INTRADAY_ARCHITECTURE.md`,
+`V2_SETUP_FAMILIES.md` and `V2_TOUCH_ENTRY_AND_INVALIDATION.md`. The Sniper
+data flow below is unchanged; with `EnableIntradayEngine=false` it is the
+whole system.
 
 ## Data-flow per event
 

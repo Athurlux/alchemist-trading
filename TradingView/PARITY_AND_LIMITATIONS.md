@@ -1,3 +1,8 @@
+> **PARITY STATUS (v2, 2026-07): OUTDATED.** The MQL5 EA moved to v2
+> (intraday setup families, touch execution, setup router). This indicator
+> still mirrors the v1 Sniper logic only. The MQL5 EA is the production
+> source of truth; TradingView parity will be updated after v2 is validated.
+
 # Alchemist TradingView Indicator — Parity & Limitations
 
 Companion to `AlchemistIndicator.pine` v1.0.0. Source of truth: the MQL5

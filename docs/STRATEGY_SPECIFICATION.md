@@ -157,3 +157,17 @@ The final setup pages list "LIQUIDITY / TS / TL / QT" and mark `[TS]` in FIBO St
 ## 17. Fibo Circle / Fibo Storyline — analysis-only
 
 The PDF describes a Fibonacci circle (levels 1.893/2) around consolidations and a custom retracement ladder (0.109, 0.127, 0.145, 0.214, 0.232, 0.25, 0.618, 0.636, 0.654, 0.786, 0.804, 0.822) with very large RR targets. No complete, defensible entry rules are derivable, so both are disabled by default and excluded from live entry logic in v1 (`UseFiboCircle`/`UseFiboStoryline` are inert placeholders).
+
+
+## 18. V2 — Intraday setup families
+
+V2 adds an intraday opportunity engine that trades RBS/SBR continuation, OCL
+retest, EOB reaction, sweep reversal, deterministic S/R reaction and (as an
+explicitly supplementary rule) Quasimodo, on the entry TF plus M15/M30
+context, WITHOUT requiring the full §12 Sniper sequence. The Sniper sequence
+itself is unchanged and remains the only trade source when
+`EnableIntradayEngine=false`. Family-mandatory vs optional rules, HTF context
+classification (aligned/countertrend/neutral), touch entry, structural
+invalidation, supersession, normalized quality scoring and setup-intelligence
+logging are specified in `V2_SETUP_FAMILIES.md` and
+`V2_TOUCH_ENTRY_AND_INVALIDATION.md`.

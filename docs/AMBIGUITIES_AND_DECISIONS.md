@@ -18,10 +18,20 @@ Every concept where the PDF is visual/discretionary and a programmed interpretat
 | 12 | **Engulfing OB strength** | "Liquidity sweep ⇒ stronger OB / reversal signal" | Whether sweep is mandatory | Sweep is already mandatory earlier in the sequence (stage 4), so the EOB itself does not re-require one; body-engulf default | `EngulfingMode=BODY`, `MinimumEngulfingBodyRatio=1.0` |
 | 13 | **Fibo Circle** | Circle tool (1.893/2) around consolidation → KEY entry | Geometry not reproducible deterministically from the pages | Excluded from live logic in v1 | `UseFiboCircle=false` (inert) |
 | 14 | **Fibo Storyline** | Custom retracement ladder + add-on entries, TP 35–57 RR | Objective entry/exit rules | Excluded from live logic in v1; production defaults use RR 2.0 | `UseFiboStoryline=false` (inert) |
-| 15 | **Quasimodo (QML)** | Reversal pattern pages | Distinct programmable rule beyond sweep+CHOCH | Not implemented as a separate module in v1: the enforced sequence (sweep of a high → bearish CHOCH) *is* the QM mechanic. Documented, revisit in v2 | — |
+| 15 | **Quasimodo (QML)** | Reversal pattern pages | Distinct programmable rule beyond sweep+CHOCH | v1: covered by sweep+CHOCH. **v2: implemented as `QMEngine` with an explicitly documented [SUPPLEMENTARY V2 RULE]** (L1/H1/H2 + confirmed neckline close, shoulder-return zone, SL beyond extreme — see V2_SETUP_FAMILIES.md); NOT claimed to be the PDF's definition. Off by default until tester-validated | `EnableQMSetup=false` |
 | 16 | **Classic A / Classic V** | "Extreme of the swing; stronger with liquidity sweep" | Quantification | Covered by swing-extreme liquidity levels + sweep requirement; no separate module | — |
 | 17 | **CRT / "SNR inside CRT is not good"** | One garbled sentence (p6) | Everything | Ignored — untranslatable fragment | — |
 | 18 | **Session trade counting** | — | PDF says nothing about trade frequency | "Session" approximated as the configured trading window (one window/day in v1) | `MaximumTradesPerSession=1` |
 | 19 | **Protected swing for CHOCH** | CHOCH labels at the latest LH/HL | Formal selection rule | Most recent confirmed unbroken external opposite swing | documented in spec §2 |
 
 Decisions #4–#7, #9–#12, #18, #19 are **supplementary implementation rules** (required for determinism, not contradicting the PDF). #13/#14 are deliberate scope exclusions. #1 is an honest unknown.
+
+### V2 additions (2026-07)
+
+| # | Concept | Missing in PDF | Programmed decision | Config / default |
+|---|---|---|---|---|
+| 20 | Intraday S/R | The PDF has no deterministic S/R definition | Cluster of ≥N confirmed swing pivots within tolerance on M15/M30; close-through invalidation; dead anchors never rebuild. **[SUPPLEMENTARY V2 RULE]** | `SR*` inputs |
+| 21 | Sweep for intraday families | Whether every setup needs a sweep | Sweep is mandatory ONLY for the sweep-reversal family; for RBS/SBR/OCL/EOB/SR/QM it is optional confluence (quality points) | family matrix in V2_SETUP_FAMILIES.md |
+| 22 | HTF bias for intraday | PDF teaches the H1-anchored sequence only | Bias becomes context (ALIGNED/COUNTERTREND/NEUTRAL) for intraday families, never a global kill switch; Sniper keeps strict v1 behaviour | `AllowIntradayCounterTrend`, `AllowIntradayWhenHTFNeutral` |
+| 23 | Intraday entry TF input | Draft asked for a separate IntradayEntryTimeframe | Intraday entry TF = `EntryTimeframe` (one entry clock; avoids duplicate engines and conflicting new-bar events). Context TFs configurable | `IntradayContextTimeframe1/2` |
+| 24 | Quality thresholds | No basis for grade cutoffs | Descriptive grades (A+..C); gate OFF by default; thresholds deliberately not optimized to history | `UseQualityGate=false` |

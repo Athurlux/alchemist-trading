@@ -22,6 +22,16 @@ MetaEditor; **compilation has NOT been run here** (stated honestly). Compile wit
 | `TestSwingDetection` | pivot high/low on synthetic series; strict-right/tie-left rules; wing-boundary cases; 1-wing (IDM) pivots; flat series |
 | `TestStructureDetection` | bullish/bearish break under CLOSE_ONLY vs WICK_AND_CLOSE; wick-only false break; buffer edges; exact-level rejection |
 | `TestSessionConversion` | trading windows incl. midnight crossing and 24h; QT quarters for daily and 90-minute cycles; pre-anchor rollback; cycle-start consistency |
+| `TestIntradayRBSSBR` (v2) | bullish break -> RBS zone / bearish -> SBR; level/tolerance; placement maths; fresh-setup-only via supersession; newer structure supersedes; deterministic IDs |
+| `TestIntradayOCL` (v2) | OCL = first displacement candle open; unknown break time rejected; all-directional-leg fallback |
+| `TestIntradayEOB` (v2) | body/full-range engulf; EOB zone bounds; non-engulfed last opposing candle rejects |
+| `TestSupportResistance` (v2) | pivot clustering, touch counts, seed tolerance, zone padding, degenerate inputs |
+| `TestQMDetection` (v2) | full L1/H1/H2 + confirmed neckline close required; buffer; no higher-high -> no QM; insufficient pivots rejected |
+| `TestSetupQuality` (v2) | disabled QT/SMT/IDM removed from denominator (N/A != FAILED); renormalization when enabling; validity independent of score; grades |
+| `TestTouchEntry` (v2) | **critical touch test**: armed before touch, the touching TICK executes (no candle close); BUY on ASK / SELL on BID; no duplicate execution; consumed entry rejected + dead forever |
+| `TestSetupInvalidation` (v2) | **critical supersession + target-before-entry tests** (SELL 3350/TP 3345 scenario); opposite structure; TF isolation; stale events ignored; age expiry; no resurrection |
+| `TestSetupRouter` (v2) | duplicate/dead rejection; same-direction confluence; same-family supersession; opposite-vs-commitment priority; sniper overlap; capacity |
+| `TestPendingLifecycle` (v2) | submit bookkeeping; fill/removal reconciliation by ticket; invalidation cancels own pending; restart never duplicates (stale ticket -> CANCELLED + dead id); fresh VALIDATED survives restart |
 
 Run each on: a 5-digit FX pair (EURUSD), a 3-digit JPY pair (USDJPY), gold
 (XAUUSD), and one suffixed symbol (e.g. `EURUSD.m`) — the risk script reads the
@@ -51,6 +61,31 @@ commission set to the broker's real value (also mirror it in
 Classification for optimization: **structural** = structure/POI/liquidity/IDM
 inputs; **risk** = RiskPercent etc. (fixed by policy, never optimized);
 **execution** = spread/retry (never optimized); **visual** = never optimized.
+
+## 2b. V2 Strategy Tester configurations
+
+Model **Every tick based on real ticks**. Primary: XAUUSD M5 with
+`Alchemist_XAUUSD_Intraday.set`; also EURUSD M5 and GBPUSD M5 (points-scaled
+tolerances reduced accordingly). Cover trending, ranging, high-volatility and
+quiet periods. The acceptance goal is CORRECT BEHAVIOUR, not profit.
+
+| # | Configuration | Verify |
+|---|---|---|
+| V2-A | Legacy Sniper only (`Alchemist_Legacy_Sniper.set`) | v1-equivalent behaviour; zero intraday activity |
+| V2-B | Intraday only (Sniper starves: `AllowCounterTrendTrading=false` + neutral H1 period) | families trade independently of H1 POI |
+| V2-C | Sniper + Intraday | router prevents duplicate/opposite conflicts; no double order for one market idea |
+| V2-D | Signal only | alerts + journal rows, zero orders |
+| V2-E | Dry run | full validation + logged requests, zero orders |
+| V2-F | $10 deposit | MINIMUM_LOT_EXCEEDS_RISK skips are CORRECT results; no forced min lot |
+| V2-G/H | countertrend disabled / enabled | context gate honoured; risk multiplier applied when enabled |
+| V2-I | quality gate disabled (default) | valid B/C setups execute; scores journaled |
+| V2-J | pending-limit touch mode | one pending per setup; cancelled on invalidation/supersession; server expiry honoured |
+| V2-K | market-on-tick touch mode | entry on the touching tick, never on bar close; BUY at ask / SELL at bid |
+| V2-L | trade-count | with the intraday preset, >2 sequential valid setups execute in one day when protection allows; never forced to 5 |
+
+For every run inspect: trade family + quality in the setups CSV, entry
+timing vs zone touch, SL/TP vs plan, duplicates (none), pending cancellations
+with reasons, supersession chains, drawdown, MFE/MAE columns.
 
 ## 3. Live-demo checks (manual)
 

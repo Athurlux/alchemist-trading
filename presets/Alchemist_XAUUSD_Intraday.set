@@ -1,0 +1,111 @@
+; AlchemistEA v2 - XAUUSD INTRADAY preset (DRY RUN first, on purpose).
+; Sniper + intraday families on M5 entry with M15/M30 context. Point-based
+; tolerances are gold-scaled (XAUUSD points are 0.01). Maximum trades/day
+; is a CAP for multiple sequential valid setups, never a quota.
+; QM stays OFF until its supplementary deterministic rule is validated
+; in the tester (see docs/V2_SETUP_FAMILIES.md).
+OperatingMode=2
+MagicNumber=26071910
+LogLevel=3
+WriteCSVLog=true
+WriteStateTransitionLog=true
+WriteRejectedSetupLog=true
+; --- intraday engine ---
+EnableIntradayEngine=true
+EnableRBSSetup=true
+EnableSBRSetup=true
+EnableOCLSetup=true
+EnableEOBSetup=true
+EnableSweepReversalSetup=true
+EnableSupportResistanceSetup=true
+EnableQMSetup=false
+AllowIntradayCounterTrend=true
+AllowIntradayWhenHTFNeutral=true
+MaximumArmedIntradaySetups=3
+IntradayContextTimeframe1=15
+IntradayContextTimeframe2=30
+; --- touch entry ---
+IntradayTouchMode=0
+IntradayEntryPlacement=1
+IntradayCustomZonePercent=50.0
+RequireFreshTouchAfterArming=true
+TouchTolerancePoints=0
+IntradayMinimumMoveAwayATR=0.25
+; --- lifetime / invalidation ---
+IntradayMaxAgeBarsM5=36
+IntradayMaxAgeBarsM15=24
+IntradayMaxAgeBarsM30=16
+CancelOnOppositeStructure=true
+CancelOnNewerStructure=true
+CancelIfTargetReachedBeforeEntry=true
+CancelIfInvalidationBreachedBeforeEntry=true
+; --- zones (gold-scaled points) ---
+IntradayBreakRetestTolerancePoints=150
+IntradayOCLBandPoints=150
+SweepReversalMaxBars=20
+SRMinimumTouches=2
+SRZoneTolerancePoints=250
+SRZoneToleranceATR=0.3
+SRMaximumAgeBars=200
+SRInvalidateOnCloseThrough=true
+SRInvalidationBufferPoints=80
+QMZoneTolerancePoints=150
+QMZoneToleranceATR=0.2
+QMMaximumAgeBars=120
+QMBreakBufferPoints=0
+; --- quality: score everything, gate nothing (data collection phase) ---
+UseQualityScoring=true
+UseQualityGate=false
+MinimumQualityPercent=60.0
+; --- targets: smaller intraday moves are acceptable by design ---
+IntradayTakeProfitMode=4
+IntradayTargetRR=1.5
+IntradayMinimumRR=1.0
+IntradayFixedTargetPoints=300
+IntradayStopBufferPoints=100
+IntradayStopBufferATR=0.1
+; --- risk (multipliers are transparent; 1% absolute ceiling holds) ---
+RiskMode=0
+RiskPercent=0.50
+MaximumAllowedRiskPercent=1.0
+SkipIfMinimumLotExceedsRisk=true
+SniperRiskMultiplier=1.0
+AlignedIntradayRiskMultiplier=1.0
+CounterTrendRiskMultiplier=0.5
+NeutralContextRiskMultiplier=0.75
+; --- account protection: up to 5 sequential valid trades, still guarded ---
+MaximumTradesPerDay=5
+MaximumTradesPerSession=5
+MaximumConsecutiveLosses=3
+DailyLossLimitPercent=2.0
+WeeklyLossLimitPercent=4.0
+MaximumEquityDrawdownPercent=10.0
+MaximumOpenRiskPercent=1.0
+AllowMultiplePositions=false
+MaximumPositionsPerSymbol=1
+MaximumPositionsOverall=1
+; --- sniper leg (unchanged, gold-scaled like the v1 XAUUSD preset) ---
+AllowCounterTrendTrading=false
+MinimumSwingDistanceATR=0.6
+MinimumDisplacementBodyATR=0.5
+LiquiditySweepMinimumPoints=50
+LiquiditySweepMaximumDistanceFromPOI=5000
+EqualLevelTolerancePoints=150
+OCLBandPoints=150
+BreakRetestTolerancePoints=150
+StopBufferPoints=100
+POIInvalidationBuffer=150
+MaximumEntryDistancePoints=1500
+MaximumSpreadAsFractionOfStop=0.20
+TargetRiskReward=2.0
+MinimumAcceptedRR=1.5
+UseIDMConfirmation=true
+; --- optional modules stay off (scored as N/A, never as failures) ---
+UseAsiaRange=false
+UseQuarterlyTheory=false
+UseSMT=false
+UseTrendlineKey=false
+UseTSFilter=false
+DrawIntradayZones=true
+KeepHistoricalIntradayObjects=false
+ShowPanel=true

@@ -1,7 +1,12 @@
-# AlchemistEA — MetaTrader 5 Expert Advisor
+# AlchemistEA v2 — MetaTrader 5 Expert Advisor
 
 Systematic implementation of the trading methodology in
-`Alchemist-concepts-in-forex-trading.pdf` (repo root). This directory is a
+`reference/Alchemist-concepts-in-forex-trading.pdf`. **v2** adds an intraday
+opportunity engine (RBS/SBR, OCL, EOB, sweep-reversal, deterministic S/R and
+supplementary QM families on M5/M15/M30, touch-based execution, setup routing
+and trade-intelligence logging) alongside the original v1 "Sniper" sequence,
+which is preserved unchanged (`EnableIntradayEngine=false` = legacy
+behaviour). See `docs/V2_INTRADAY_ARCHITECTURE.md`. This directory is a
 self-contained MQL5 project, unrelated to the hotspot system in the rest of
 the repository.
 
@@ -14,11 +19,12 @@ no grid, no averaging down, no DLLs, no network calls, no account locks.
 ```
 trading/
   MQL5/Experts/AlchemistEA/AlchemistEA.mq5   the EA
-  MQL5/Include/Alchemist/*.mqh               22 modules
-  MQL5/Scripts/AlchemistTests/*.mq5          5 deterministic test scripts
+  MQL5/Include/Alchemist/*.mqh               30 modules (23 v1 + 7 v2)
+  MQL5/Scripts/AlchemistTests/*.mq5          15 deterministic test scripts
   docs/                                      spec, ambiguities, assumptions,
                                              architecture, inputs, test plan
-  presets/                                   5 .set presets
+  presets/                                   8 .set presets (v2: Legacy_Sniper,
+                                             XAUUSD_Intraday, ..._SignalOnly)
 ```
 
 ## Install & compile

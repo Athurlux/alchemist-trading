@@ -42,7 +42,15 @@ private:
    double            m_initial_risk[];   // |entry - initial_sl|
    bool              m_partial_done[];
    bool              m_be_done[];
+   double            m_mfe[];            // V2: max favourable excursion (price)
+   double            m_mae[];            // V2: max adverse excursion (price)
    datetime          m_last_managed_bar;
+
+   //--- V2: excursions of recently closed positions (ring buffer) ----
+   ulong             m_closed_tickets[16];
+   double            m_closed_mfe[16];
+   double            m_closed_mae[16];
+   int               m_closed_next;
 
    int               FindTicket(const ulong ticket)
      {
@@ -62,16 +70,25 @@ private:
       ArrayResize(m_initial_risk, idx + 1);
       ArrayResize(m_partial_done, idx + 1);
       ArrayResize(m_be_done, idx + 1);
+      ArrayResize(m_mfe, idx + 1);
+      ArrayResize(m_mae, idx + 1);
       m_tickets[idx]      = ticket;
       m_initial_sl[idx]   = PositionGetDouble(POSITION_SL);
       m_initial_risk[idx] = MathAbs(PositionGetDouble(POSITION_PRICE_OPEN) - m_initial_sl[idx]);
       m_partial_done[idx] = false;
       m_be_done[idx]      = false;
+      m_mfe[idx]          = 0.0;
+      m_mae[idx]          = 0.0;
       return idx;
      }
 
    void              Untrack(const int idx)
      {
+      // preserve final excursions for post-close journaling
+      m_closed_tickets[m_closed_next % 16] = m_tickets[idx];
+      m_closed_mfe[m_closed_next % 16]     = m_mfe[idx];
+      m_closed_mae[m_closed_next % 16]     = m_mae[idx];
+      m_closed_next++;
       const int n = ArraySize(m_tickets);
       for(int i = idx; i < n - 1; ++i)
         {
@@ -80,12 +97,16 @@ private:
          m_initial_risk[i] = m_initial_risk[i + 1];
          m_partial_done[i] = m_partial_done[i + 1];
          m_be_done[i]      = m_be_done[i + 1];
+         m_mfe[i]          = m_mfe[i + 1];
+         m_mae[i]          = m_mae[i + 1];
         }
       ArrayResize(m_tickets, n - 1);
       ArrayResize(m_initial_sl, n - 1);
       ArrayResize(m_initial_risk, n - 1);
       ArrayResize(m_partial_done, n - 1);
       ArrayResize(m_be_done, n - 1);
+      ArrayResize(m_mfe, n - 1);
+      ArrayResize(m_mae, n - 1);
      }
 
    double            CurrentRR(const bool is_buy, const double open, const double risk)
@@ -111,7 +132,30 @@ public:
                                               m_max_duration_bars(0),
                                               m_close_at_session_end(false),
                                               m_close_on_opposite_shift(true),
-                                              m_last_managed_bar(0) {}
+                                              m_last_managed_bar(0),
+                                              m_closed_next(0)
+     {
+      for(int i = 0; i < 16; ++i)
+        {
+         m_closed_tickets[i] = 0;
+         m_closed_mfe[i] = 0.0;
+         m_closed_mae[i] = 0.0;
+        }
+     }
+
+   // V2: final MFE/MAE (price distance) of a recently closed position.
+   bool              GetClosedExcursions(const ulong position_ticket,
+                                         double &mfe, double &mae) const
+     {
+      for(int i = 0; i < 16; ++i)
+         if(m_closed_tickets[i] == position_ticket)
+           {
+            mfe = m_closed_mfe[i];
+            mae = m_closed_mae[i];
+            return true;
+           }
+      return false;
+     }
 
    void              Configure(const string symbol, const long magic, CLogger *log,
                                CExecutionEngine *exec, CMarketDataService *md,
@@ -186,6 +230,16 @@ public:
          const double risk = m_initial_risk[idx];
          const double rr   = CurrentRR(is_buy, open, risk);
          const double pt   = SymbolInfoDouble(m_symbol, SYMBOL_POINT);
+
+         //--- V2: MFE/MAE tracking (analysis data only - never used to
+         //    alter the live trade)
+           {
+            const double px = is_buy ? SymbolInfoDouble(m_symbol, SYMBOL_BID)
+                                     : SymbolInfoDouble(m_symbol, SYMBOL_ASK);
+            const double fav = is_buy ? (px - open) : (open - px);
+            if(fav > m_mfe[idx])  m_mfe[idx] = fav;
+            if(-fav > m_mae[idx]) m_mae[idx] = -fav;
+           }
 
          //--- opposite structure shift exit (closed-bar based, urgent)
          if(m_close_on_opposite_shift && opposite_shift_bullish_valid &&

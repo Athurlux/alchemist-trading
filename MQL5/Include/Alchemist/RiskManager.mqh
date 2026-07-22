@@ -83,12 +83,24 @@ public:
 
    // Main sizing routine. Returns REJ_NONE and a valid volume, or a
    // rejection code with volume = 0.
+   // risk_multiplier (V2): transparent per-family scaling of the desired
+   // risk money (e.g. lower risk for countertrend intraday setups). The
+   // scaled risk is still hard-capped by MaximumAllowedRiskPercent - a
+   // multiplier can never raise effective risk past the absolute ceiling.
    ENUM_REJECT_CODE  CalculateVolume(const bool is_buy, const double entry, const double sl,
-                                     double &volume, double &expected_loss, double &risk_money)
+                                     double &volume, double &expected_loss, double &risk_money,
+                                     const double risk_multiplier = 1.0)
      {
       volume = 0.0;
       expected_loss = 0.0;
       risk_money = DesiredRiskMoney();
+      if(risk_multiplier > 0.0 && risk_multiplier != 1.0)
+        {
+         risk_money *= risk_multiplier;
+         const double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+         if(eq > 0 && m_max_allowed_risk_percent > 0)
+            risk_money = MathMin(risk_money, eq * m_max_allowed_risk_percent / 100.0);
+        }
 
       const double vmin = SymbolInfoDouble(m_symbol, SYMBOL_VOLUME_MIN);
       const double vmax = SymbolInfoDouble(m_symbol, SYMBOL_VOLUME_MAX);
