@@ -1,0 +1,1989 @@
+//@version=6
+// =====================================================================
+// Alchemist TradingView Indicator  v1.0.0
+//
+// Pine Script v6 port of the analytical / signal pipeline of AlchemistEA
+// (trading/MQL5/Experts/AlchemistEA/AlchemistEA.mq5).
+//
+// Reproduced sequence (buy shown; sell is the inverse):
+//   HTF bias -> HTF POI -> POI touch -> liquidity sweep ->
+//   LTF CHOCH/BOS -> IDM cleared -> entry zone retrace -> filters ->
+//   confirmed signal (theoretical Entry/SL/TP).
+//
+// This is an INDICATOR: it draws and alerts only. Broker-side execution,
+// risk sizing, margin/stop-level validation and position management stay
+// in the MQL5 EA. See TradingView/PARITY_AND_LIMITATIONS.md for every
+// deliberate difference from the MQL5 implementation.
+//
+// Non-repainting contract:
+//  - All engine logic runs on CLOSED bars of the configured timeframes,
+//    fetched with request.security(..., expr[1], lookahead_on) — the
+//    confirmed-bar pattern that returns identical values historically
+//    and in real time.
+//  - Pivots only become usable after their right-side bars have closed.
+//  - The single tick-level trigger of the EA (POI touch) is approximated
+//    at entry-TF bar close (documented).
+// =====================================================================
+indicator("Alchemist TradingView Indicator", shorttitle = "Alchemist",
+     overlay = true, max_boxes_count = 250, max_lines_count = 500,
+     max_labels_count = 500)
+
+const string VERSION = "1.0.0"
+
+// ============================ INPUTS =================================
+// Groups mirror the EA input blocks; defaults mirror AlchemistEA.mq5.
+string G01 = "1. General"
+string G02 = "2. Timeframes"
+string G03 = "3. Swing Detection"
+string G04 = "4. Structure"
+string G05 = "5. POIs"
+string G06 = "6. Liquidity"
+string G07 = "7. Sessions"
+string G08 = "8. IDM"
+string G09 = "9. Entry Zones"
+string G10 = "10. Quarterly Theory"
+string G11 = "11. SMT"
+string G12 = "12. Trendlines"
+string G13 = "13. Signal Rules"
+string G14 = "14. Risk/Target Preview"
+string G15 = "15. Visuals"
+string G16 = "16. Alerts"
+string G17 = "17. Debugging"
+
+// --- 2. Timeframes (EA: BiasTimeframe=POITimeframe=H1, Conf=M15, Entry=M5)
+tfHTF   = input.timeframe("60", "HTF bias / POI timeframe", group = G02,
+     tooltip = "EA BiasTimeframe + POITimeframe (both H1 by default; the EA uses one H1 structure engine for both).")
+tfConf  = input.timeframe("15", "Confirmation timeframe (liquidity swings)", group = G02)
+tfEntry = input.timeframe("5",  "Entry timeframe", group = G02,
+     tooltip = "EA EntryTimeframe (M1/M3/M5; default M5). For full fidelity keep the chart timeframe <= this value.")
+
+// --- 3. Swings
+swLeft       = input.int(3,   "Pivot left bars", minval = 1, group = G03)
+swRight      = input.int(3,   "Pivot right bars (confirmation delay)", minval = 1, group = G03)
+swMinDistPts = input.float(0.0, "External swing min distance (points)", minval = 0, group = G03)
+swMinDistATR = input.float(0.5, "External swing min distance (ATR mult)", minval = 0, step = 0.05, group = G03)
+
+// --- 4. Structure
+stBreakModeS = input.string("Close only", "Break confirmation mode", options = ["Close only", "Wick and close"], group = G04)
+stBufPts     = input.float(0.0,  "Break buffer (points)", minval = 0, group = G04)
+stBufATR     = input.float(0.05, "Break buffer (ATR mult)", minval = 0, step = 0.01, group = G04)
+stReqDisp    = input.bool(true,  "Require displacement body for BOS/CHOCH", group = G04)
+stMinDispATR = input.float(0.5,  "Min displacement body (ATR mult)", minval = 0, step = 0.05, group = G04)
+
+// --- 5. POIs (EA POIMode=LAST_OPPOSING_CANDLE; manual chart-object mode is not portable)
+poiZoneModeS   = input.string("Body only", "POI zone construction", options = ["Full candle", "Body only", "Open to extreme", "OCL band", "Custom percentage"], group = G05)
+poiCustomPct   = input.float(50.0, "Custom-percentage zone size (%)", minval = 1, maxval = 100, group = G05)
+poiMaxAgeBars  = input.int(72,   "POI expiry (POI-TF bars, 0 = none)", minval = 0, group = G05)
+poiMaxMit      = input.int(2,    "Max touches before stale", minval = 0, group = G05)
+poiRequireFresh = input.bool(true, "Reject over-mitigated POI", group = G05)
+poiInvalidateOnClose = input.bool(true, "Close through distal side kills POI", group = G05)
+poiInvBufPts   = input.float(20.0, "Invalidation buffer (points)", minval = 0, group = G05)
+oclBandPts     = input.float(30.0, "OCL band half-width (points)", minval = 0, group = G05)
+poiMaxHistory  = input.int(20,   "Max historical POI boxes kept", minval = 1, maxval = 100, group = G05)
+
+// --- 6. Liquidity
+liqUseSwings   = input.bool(true,  "Swing highs/lows as liquidity", group = G06)
+liqUseEqual    = input.bool(true,  "Equal highs/lows", group = G06)
+liqUseDaily    = input.bool(true,  "Previous day high/low", group = G06)
+liqUseWeekly   = input.bool(false, "Previous week high/low", group = G06)
+liqSweepMinPts = input.float(5.0,  "Min breach beyond level (points)", minval = 0, group = G06)
+liqSweepMinATR = input.float(0.0,  "Min breach (ATR mult)", minval = 0, step = 0.05, group = G06)
+liqMaxDistPOIPts = input.float(500.0, "Max level distance from POI (points, 0 = off)", minval = 0, group = G06)
+liqReclaimReq  = input.bool(true,  "Reclaim close required", group = G06)
+liqReclaimBars = input.int(3,      "Bars allowed for reclaim", minval = 1, group = G06)
+liqEqlTolPts   = input.float(20.0, "Equal-level tolerance (points)", minval = 0, group = G06)
+
+// --- 7. Sessions
+// The EA default clock is broker SERVER time, which TradingView cannot see.
+// Set this timezone to your broker's server timezone for log parity
+// (e.g. "Etc/GMT-2" for a UTC+2 server — Etc/GMT signs are inverted).
+tzInput  = input.string("Etc/UTC", "Strategy timezone (IANA name)", group = G07,
+     tooltip = "All session / Asia / QT arithmetic uses this clock. EA equivalent: SessionClockMode.")
+useTradingWindow  = input.bool(false, "Restrict entries to a trading window", group = G07)
+tradingWindowSess = input.session("0700-2000", "Trading window", group = G07)
+useAsia  = input.bool(false, "Use Asia range as liquidity", group = G07)
+asiaSess = input.session("0000-0600", "Asia session", group = G07)
+
+// --- 8. IDM
+useIDM        = input.bool(true, "Require IDM / valid pullback", group = G08)
+idmBreakModeS = input.string("Wick", "How IDM is cleared", options = ["Wick", "Close"], group = G08)
+idmBufPts     = input.float(0.0, "IDM clear buffer (points)", minval = 0, group = G08)
+
+// --- 9. Entry Zones
+ezModeS         = input.string("Best confluence", "Entry zone selection", options = ["Best confluence", "Engulfing OB", "OCL", "RBS/SBR"], group = G09)
+ezUseOCL        = input.bool(true, "OCL zones", group = G09)
+ezUseRBS        = input.bool(true, "RBS/SBR retest zones", group = G09)
+ezUseEOB        = input.bool(true, "Engulfing OB zones", group = G09)
+ezEngulfModeS   = input.string("Body", "Engulfment definition", options = ["Body", "Full range"], group = G09)
+ezMinEngulfRatio = input.float(1.0, "Min shift body / opposing body ratio", minval = 0, step = 0.1, group = G09)
+ezRetestTolPts  = input.float(20.0, "RBS/SBR retest tolerance (points)", minval = 0, group = G09)
+ezMaxRetestBars = input.int(30, "Max bars to wait for retest", minval = 1, group = G09)
+ezExpiryBars    = input.int(30, "Entry zone lifetime (entry-TF bars)", minval = 1, group = G09)
+
+// --- 10. Quarterly Theory (EA default: disabled; timing FILTER only)
+useQT          = input.bool(false, "Enable Quarterly Theory filter", group = G10)
+qtModeS        = input.string("Session (6h)", "Cycle mode", options = ["Daily (24h)", "Session (6h)", "Ninety minute", "Custom duration"], group = G10)
+qtAnchorHour   = input.int(0, "Cycle anchor hour (strategy clock)", minval = 0, maxval = 23, group = G10)
+qtAnchorMin    = input.int(0, "Cycle anchor minute", minval = 0, maxval = 59, group = G10)
+qtCustomMinutes = input.int(360, "Custom cycle duration (minutes)", minval = 4, group = G10)
+qtAllowedQuarters = input.string("3", "Allowed entry quarters (CSV, empty = all)", group = G10,
+     tooltip = "EA AllowedEntryQuarters. Default \"3\" = Distribution, matching the PDF's Q3-entry examples.")
+qtRequireManip = input.bool(true, "Require Q2 manipulation before Q3/Q4 entry", group = G10)
+
+// --- 11. SMT (EA default: disabled; confirmation data only)
+useSMT         = input.bool(false, "Enable SMT", group = G11)
+smtRequired    = input.bool(false, "Require SMT confirmation for entry", group = G11)
+smtCompanionSym = input.symbol("", "SMT companion symbol", group = G11)
+smtRelationS   = input.string("Positive", "Relationship", options = ["Positive", "Inverse"], group = G11)
+tfSMT          = input.timeframe("15", "SMT timeframe", group = G11)
+smtLookback    = input.int(120, "SMT lookback bars", minval = 30, group = G11)
+smtMaxDiffBars = input.int(3, "Max pivot time difference (bars)", minval = 0, group = G11)
+smtTolPts      = input.float(0.0, "Swing tolerance (points)", minval = 0, group = G11)
+
+// --- 12. Trendlines (EA default: disabled; third-touch rule)
+useTL          = input.bool(false, "Enable Trendline Key", group = G12)
+tlTolPts       = input.float(30.0, "Touch tolerance (points)", minval = 0, group = G12)
+tlTolATR       = input.float(0.2, "Touch tolerance (ATR mult)", minval = 0, step = 0.05, group = G12)
+tlMinBars      = input.int(5, "Min bars between anchor touches", minval = 1, group = G12)
+tlMaxBars      = input.int(200, "Max bars between anchor touches", minval = 2, group = G12)
+tlRequireRejection = input.bool(true, "Require rejection at third touch", group = G12)
+tlAllowBroken  = input.bool(false, "Allow broken trendline", group = G12)
+
+// --- 13. Signal Rules (FSM configuration)
+allowCounterTrend  = input.bool(false, "Allow counter-trend (transitional bias)", group = G13)
+poiTouchTimeoutBars = input.int(48, "POI active timeout (entry-TF bars)", minval = 0, group = G13)
+setupExpiryBars    = input.int(36, "Setup expiry from sweep (entry-TF bars)", minval = 0, group = G13)
+cooldownBars       = input.int(6,  "Cooldown after setup ends (entry-TF bars)", minval = 0, group = G13)
+entryMethodS       = input.string("Market after confirmation", "Entry method", options = ["Market after confirmation", "Limit at zone proximal", "Limit at zone midpoint", "Limit at zone distal", "Limit at custom percentage"], group = G13)
+entryZonePct       = input.float(50.0, "Custom limit placement (% into zone)", minval = 0, maxval = 100, group = G13)
+maxEntryDistPts    = input.float(300.0, "Max price distance from zone (points, 0 = off)", minval = 0, group = G13)
+atrPeriod          = input.int(14, "ATR period (all modules)", minval = 1, group = G13)
+
+// --- 14. Risk/Target Preview (theoretical prices only — see README)
+slModeS        = input.string("Max of protective levels", "Stop-loss mode", options = ["Max of protective levels", "Beyond sweep extreme", "Beyond POI", "Beyond order block", "Beyond structure swing", "ATR"], group = G14)
+slBufPts       = input.float(10.0, "Stop buffer (points)", minval = 0, group = G14)
+slBufATR       = input.float(0.1, "Stop buffer (ATR mult)", minval = 0, step = 0.05, group = G14)
+slAtrMult      = input.float(1.5, "SL distance for ATR mode (ATR mult)", minval = 0, step = 0.1, group = G14)
+minStopATR     = input.float(0.3, "Reject stops narrower than (ATR mult)", minval = 0, step = 0.05, group = G14)
+maxStopATR     = input.float(5.0, "Reject stops wider than (ATR mult)", minval = 0, step = 0.1, group = G14)
+rejectStopNarrow = input.bool(true, "Reject if stop too narrow", group = G14)
+rejectStopWide = input.bool(true, "Reject if stop too wide", group = G14)
+tpModeS        = input.string("Fixed RR", "Target mode", options = ["Fixed RR", "External liquidity", "Previous high/low"], group = G14,
+     tooltip = "The EA's other TP modes fall back to fixed RR in its v1 code path and are therefore not listed here.")
+targetRR       = input.float(2.0, "Target risk:reward", minval = 0.1, step = 0.1, group = G14)
+minRR          = input.float(1.5, "Minimum accepted RR", minval = 0.1, step = 0.1, group = G14)
+showRiskInfo   = input.bool(true, "Show risk-distance info on signal label", group = G14)
+hypAccount     = input.float(0.0, "Hypothetical account size (0 = off)", minval = 0, group = G14,
+     tooltip = "Educational estimate — not broker-validated position sizing.")
+hypRiskPct     = input.float(0.5, "Hypothetical risk per trade (%)", minval = 0, step = 0.1, group = G14)
+sltpExtendBars = input.int(60, "Keep Entry/SL/TP visible (entry-TF bars)", minval = 5, group = G14)
+
+// --- 15. Visuals
+showSwings     = input.bool(false, "Swing labels", group = G15)
+showStructure  = input.bool(true,  "BOS / CHOCH labels", group = G15)
+showPOI        = input.bool(true,  "POI boxes", group = G15)
+showLiquidity  = input.bool(true,  "Liquidity levels (live map)", group = G15)
+showSessions   = input.bool(true,  "Asia range box", group = G15)
+showSweeps     = input.bool(true,  "Sweep labels", group = G15)
+showIDM        = input.bool(true,  "IDM level", group = G15)
+showEntryZones = input.bool(true,  "Entry zone boxes", group = G15)
+showQT         = input.bool(false, "QT quarter boundaries", group = G15)
+showSMT        = input.bool(true,  "SMT divergence labels", group = G15)
+showTL         = input.bool(true,  "Trendlines", group = G15)
+showEntrySLTP  = input.bool(true,  "Entry / SL / TP lines", group = G15)
+showDashboard  = input.bool(true,  "Dashboard", group = G15)
+dashPosS       = input.string("Top right", "Dashboard position", options = ["Top right", "Top left", "Bottom right", "Bottom left", "Middle right"], group = G15)
+dashSizeS      = input.string("Small", "Dashboard text size", options = ["Tiny", "Small", "Normal"], group = G15)
+maxHistObjects = input.int(200, "Max historical drawing objects", minval = 10, maxval = 400, group = G15)
+
+// --- 16. Alerts
+useJsonAlerts  = input.bool(true, "Send dynamic JSON alert() messages", group = G16)
+
+// --- 17. Debugging
+debugMode      = input.bool(false, "Debug mode (state transitions, IDs, rejections)", group = G17)
+
+// ======================= CONSTANTS & ENUM MAPS =======================
+// Setup states — exact mirror of ENUM_SETUP_STATE in AlchemistTypes.mqh.
+// Broker-only states (ORDER_SUBMITTED..SETUP_COMPLETED) exist for numeric
+// parity of range checks but are never entered by the indicator.
+const int ST_IDLE                          = 0
+const int ST_HTF_BIAS_ESTABLISHED          = 1
+const int ST_HTF_POI_IDENTIFIED            = 2
+const int ST_WAITING_FOR_POI_TOUCH         = 3
+const int ST_POI_ACTIVE                    = 4
+const int ST_LIQUIDITY_SWEPT               = 5
+const int ST_LTF_STRUCTURE_SHIFT_CONFIRMED = 6
+const int ST_IDM_CONFIRMED                 = 7
+const int ST_WAITING_FOR_ENTRY_RETRACE     = 8
+const int ST_ENTRY_READY                   = 9
+const int ST_ORDER_SUBMITTED               = 10
+const int ST_POSITION_OPEN                 = 11
+const int ST_POSITION_MANAGEMENT           = 12
+const int ST_SETUP_COMPLETED               = 13
+const int ST_SETUP_INVALIDATED             = 14
+const int ST_COOLDOWN                      = 15
+
+// Bias — mirror of ENUM_HTF_BIAS
+const int BIAS_NEUTRAL      = 0
+const int BIAS_BULLISH      = 1
+const int BIAS_BEARISH      = 2
+const int BIAS_TRANSITIONAL = 3
+
+f_stateName(int s) =>
+    switch s
+        ST_IDLE                          => "IDLE"
+        ST_HTF_BIAS_ESTABLISHED          => "HTF_BIAS_ESTABLISHED"
+        ST_HTF_POI_IDENTIFIED            => "HTF_POI_IDENTIFIED"
+        ST_WAITING_FOR_POI_TOUCH         => "WAITING_FOR_POI_TOUCH"
+        ST_POI_ACTIVE                    => "POI_ACTIVE"
+        ST_LIQUIDITY_SWEPT               => "LIQUIDITY_SWEPT"
+        ST_LTF_STRUCTURE_SHIFT_CONFIRMED => "LTF_STRUCTURE_SHIFT_CONFIRMED"
+        ST_IDM_CONFIRMED                 => "IDM_CONFIRMED"
+        ST_WAITING_FOR_ENTRY_RETRACE     => "WAITING_FOR_ENTRY_RETRACE"
+        ST_ENTRY_READY                   => "ENTRY_READY"
+        ST_SETUP_INVALIDATED             => "SETUP_INVALIDATED"
+        ST_COOLDOWN                      => "COOLDOWN"
+        => "UNKNOWN"
+
+f_biasName(int b) =>
+    switch b
+        BIAS_BULLISH      => "BULLISH"
+        BIAS_BEARISH      => "BEARISH"
+        BIAS_TRANSITIONAL => "TRANSITIONAL"
+        => "NEUTRAL"
+
+// Resolved option enums (int mirrors of the MQL5 enums)
+int stBreakMode   = stBreakModeS == "Close only" ? 0 : 1                 // BREAK_CLOSE_ONLY / BREAK_WICK_AND_CLOSE
+int poiZoneMode   = poiZoneModeS == "Full candle" ? 0 : poiZoneModeS == "Body only" ? 1 : poiZoneModeS == "Open to extreme" ? 2 : poiZoneModeS == "OCL band" ? 3 : 4
+int idmBreakMode  = idmBreakModeS == "Wick" ? 0 : 1                       // IDM_BREAK_WICK / IDM_BREAK_CLOSE
+int ezMode        = ezModeS == "OCL" ? 0 : ezModeS == "RBS/SBR" ? 1 : ezModeS == "Engulfing OB" ? 2 : 3   // EZ_* (3 = BEST_CONFLUENCE)
+int ezEngulfMode  = ezEngulfModeS == "Body" ? 0 : 1
+int entryMethod   = entryMethodS == "Market after confirmation" ? 0 : entryMethodS == "Limit at zone proximal" ? 1 : entryMethodS == "Limit at zone midpoint" ? 2 : entryMethodS == "Limit at zone distal" ? 3 : 4
+int slMode        = slModeS == "Beyond sweep extreme" ? 0 : slModeS == "Beyond POI" ? 1 : slModeS == "Beyond order block" ? 2 : slModeS == "Beyond structure swing" ? 3 : slModeS == "ATR" ? 4 : 5  // 5 = MAX_OF_PROTECTIVE_LEVELS
+int tpMode        = tpModeS == "Fixed RR" ? 0 : tpModeS == "External liquidity" ? 1 : 2
+int qtMode        = qtModeS == "Daily (24h)" ? 0 : qtModeS == "Session (6h)" ? 1 : qtModeS == "Ninety minute" ? 2 : 3
+bool smtInverse   = smtRelationS == "Inverse"
+
+// Point = MQL5 SYMBOL_POINT equivalent. No pip/digit assumptions.
+float PT = syminfo.mintick
+
+// Mirror of AlchNormalizePrice: snap to tick size.
+f_norm(float p) =>
+    math.round(p / syminfo.mintick) * syminfo.mintick
+
+f_fmt(float p) =>
+    str.tostring(p, format.mintick)
+
+// ============================ TYPES ==================================
+type Swing
+    bool  isHigh
+    float price
+    int   t          // pivot bar open time (s)
+    int   confirmT   // open time of the bar whose close confirmed it (s)
+    bool  internal   // failed the external min-distance filter
+    bool  swept    = false
+    int   sweptT   = 0
+    bool  broken   = false
+    int   brokenT  = 0
+
+type StructEvent
+    bool  valid   = false
+    bool  bullish = false
+    bool  isChoch = false
+    float level   = na
+    int   breakT  = 0     // open time of the breaking candle (s)
+    int   confirmT = 0    // when the closed candle confirmed it (s)
+    float breakClose = na
+    float body    = na    // |close-open| of the breaking candle
+
+type POI
+    bool  active  = false
+    bool  bullish = false
+    float hi      = na
+    float lo      = na
+    int   created = 0
+    int   srcT    = 0     // source (opposing) candle open time (s)
+    int   firstTouch = 0
+    int   mitigations = 0
+    int   expiry  = 0     // 0 = no expiry
+    float invPrice = na
+    bool  touched = false
+    bool  invalidated = false
+    string source = ""
+    bool  wasInside = false
+    box   bx      = na
+
+type SweepEv
+    bool  valid   = false
+    bool  bullish = false  // bullish = sell-side liquidity taken (buy context)
+    float level   = na
+    float extreme = na
+    int   t       = 0
+    int   confirmT = 0
+    string source = ""
+
+type IDMLvl
+    bool  valid   = false
+    bool  bullish = false
+    float price   = na
+    int   t       = 0
+    bool  cleared = false
+    int   clearT  = 0
+
+type EZone
+    bool  valid  = false
+    float hi     = na
+    float lo     = na
+    int   created = 0
+    int   expiry  = 0
+    string kind   = ""
+    box   bx      = na
+
+type LiqLvl
+    float price
+    int   t
+    bool  isHigh
+    string source
+    bool  swept = false
+
+type Trendline
+    bool  valid   = false
+    bool  bullish = false
+    int   t1 = 0
+    int   t2 = 0
+    float p1 = na
+    float p2 = na
+    int   touches = 0
+    int   thirdTouchT = 0
+    bool  thirdTouchConfirmed = false
+    bool  broken = false
+    line  ln = na
+
+// One closed-bar series of a timeframe, with a Wilder ATR maintained on it.
+type Feed
+    array<float> o
+    array<float> h
+    array<float> l
+    array<float> c
+    array<int>   t      // bar open times (s), chronological (oldest first)
+    int   tfSec
+    int   maxBars
+    float atr     = na
+    float trSum   = 0.0
+    int   trCount = 0
+    float prevClose = na
+    bool  isNew   = false  // a new closed bar was appended on this chart bar
+
+f_newFeed(int tfSec, int maxBars) =>
+    Feed.new(array.new<float>(), array.new<float>(), array.new<float>(),
+         array.new<float>(), array.new<int>(), tfSec, maxBars)
+
+// Append one closed bar (deduplicated by open time). Maintains Wilder ATR
+// exactly like MQL5 iATR: SMA seed over the first `atrPeriod` TRs, then
+// Wilder smoothing.
+method push(Feed f, float o_, float h_, float l_, float c_, int t_) =>
+    f.isNew := false
+    if not na(t_) and not na(c_) and (f.t.size() == 0 or t_ > f.t.last())
+        f.o.push(o_)
+        f.h.push(h_)
+        f.l.push(l_)
+        f.c.push(c_)
+        f.t.push(t_)
+        float tr = na(f.prevClose) ? h_ - l_ : math.max(h_ - l_, math.abs(h_ - f.prevClose), math.abs(l_ - f.prevClose))
+        if f.trCount < atrPeriod
+            f.trSum += tr
+            f.trCount += 1
+            f.atr := f.trSum / f.trCount
+        else
+            f.atr := (f.atr * (atrPeriod - 1) + tr) / atrPeriod
+        f.prevClose := c_
+        if f.t.size() > f.maxBars
+            f.o.shift()
+            f.h.shift()
+            f.l.shift()
+            f.c.shift()
+            f.t.shift()
+        f.isNew := true
+    f.isNew
+
+method size(Feed f) => f.t.size()
+method lastT(Feed f) => f.t.size() > 0 ? f.t.last() : 0
+method lastC(Feed f) => f.c.size() > 0 ? f.c.last() : na
+
+// Find the chronological index of a bar by open time (search from newest).
+method indexOfTime(Feed f, int t_) =>
+    int found = -1
+    if f.t.size() > 0
+        for i = f.t.size() - 1 to 0
+            if f.t.get(i) == t_
+                found := i
+                break
+            if f.t.get(i) < t_
+                break
+    found
+
+// ================= CONFIRMED-BAR SECURITY REQUESTS ===================
+// The confirmed-bar pattern: expr[1] with lookahead_on returns the last
+// CLOSED bar of `tf` both historically and in real time — never a value
+// that was not knowable at that moment, never a repaint after refresh.
+f_secClosed(string tf) =>
+    request.security(syminfo.tickerid, tf, [open[1], high[1], low[1], close[1], time[1]], lookahead = barmerge.lookahead_on)
+
+[htfO, htfH, htfL, htfC, htfTms]      = f_secClosed(tfHTF)
+[confO, confH, confL, confC, confTms] = f_secClosed(tfConf)
+[entO, entH, entL, entC, entTms]      = f_secClosed(tfEntry)
+[pdH, pdL, pdTms] = request.security(syminfo.tickerid, "D", [high[1], low[1], time[1]], lookahead = barmerge.lookahead_on)
+[pwH, pwL, pwTms] = request.security(syminfo.tickerid, "W", [high[1], low[1], time[1]], lookahead = barmerge.lookahead_on)
+
+// SMT feeds. request.security must be called unconditionally, so an empty
+// companion falls back to the chart symbol and is ignored downstream.
+bool smtSymSet = smtCompanionSym != ""
+string smtSymEff = smtSymSet ? smtCompanionSym : syminfo.tickerid
+[smtpO, smtpH, smtpL, smtpC, smtpTms] = f_secClosed(tfSMT)
+[smtcO, smtcH, smtcL, smtcC, smtcTms] = request.security(smtSymEff, tfSMT, [open[1], high[1], low[1], close[1], time[1]], lookahead = barmerge.lookahead_on)
+float smtcMintick = request.security(smtSymEff, tfSMT, syminfo.mintick, lookahead = barmerge.lookahead_on)
+
+// ============================ FEEDS ==================================
+var Feed htfFeed  = f_newFeed(timeframe.in_seconds(tfHTF), 600)
+var Feed confFeed = f_newFeed(timeframe.in_seconds(tfConf), 600)
+var Feed entFeed  = f_newFeed(timeframe.in_seconds(tfEntry), 600)
+var Feed smtpFeed = f_newFeed(timeframe.in_seconds(tfSMT), math.max(150, smtLookback + 10))
+var Feed smtcFeed = f_newFeed(timeframe.in_seconds(tfSMT), math.max(150, smtLookback + 10))
+
+htfFeed.push(htfO, htfH, htfL, htfC, int(htfTms / 1000))
+confFeed.push(confO, confH, confL, confC, int(confTms / 1000))
+entFeed.push(entO, entH, entL, entC, int(entTms / 1000))
+if useSMT
+    smtpFeed.push(smtpO, smtpH, smtpL, smtpC, int(smtpTms / 1000))
+    if smtSymSet
+        smtcFeed.push(smtcO, smtcH, smtcL, smtcC, int(smtcTms / 1000))
+// Previous day/week levels (closed candles only, EA iHigh/iLow(...,1))
+var float prevDayHigh = na,  var float prevDayLow = na,  var int prevDayT = 0
+var float prevWeekHigh = na, var float prevWeekLow = na, var int prevWeekT = 0
+if not na(pdTms)
+    prevDayHigh := pdH
+    prevDayLow := pdL
+    prevDayT := int(pdTms / 1000)
+if not na(pwTms)
+    prevWeekHigh := pwH
+    prevWeekLow := pwL
+    prevWeekT := int(pwTms / 1000)
+
+// ======================= SWING DETECTOR ==============================
+// Mirror of CSwingDetector: a pivot at bar C is confirmed only once
+// `right` bars right of C have closed; confirm time = open time of the
+// bar whose close confirmed it. Left ties allowed, right side strict.
+type SwingDet
+    array<Swing> swings   // chronological, newest last (max 400 as in MQL5)
+    float minDistPts
+    float minDistATR
+
+f_newSwingDet(float minDistPts, float minDistATR) =>
+    SwingDet.new(array.new<Swing>(), minDistPts, minDistATR)
+
+// nth most recent swing of one type (0-based); na if absent.
+method getByType(SwingDet sd, bool isHigh, int nth) =>
+    Swing found = na
+    int seen = 0
+    if sd.swings.size() > 0
+        for i = sd.swings.size() - 1 to 0
+            Swing s = sd.swings.get(i)
+            if s.isHigh != isHigh
+                continue
+            if seen == nth
+                found := s
+                break
+            seen += 1
+    found
+
+method markSwept(SwingDet sd, int pivotT, bool isHigh, int when) =>
+    if sd.swings.size() > 0
+        for i = sd.swings.size() - 1 to 0
+            Swing s = sd.swings.get(i)
+            if s.t == pivotT and s.isHigh == isHigh
+                if not s.swept
+                    s.swept := true
+                    s.sweptT := when
+                break
+
+method markBroken(SwingDet sd, int pivotT, bool isHigh, int when) =>
+    if sd.swings.size() > 0
+        for i = sd.swings.size() - 1 to 0
+            Swing s = sd.swings.get(i)
+            if s.t == pivotT and s.isHigh == isHigh
+                if not s.broken
+                    s.broken := true
+                    s.brokenT := when
+                break
+
+// External filter: distance from the most recent confirmed swing of the
+// OPPOSITE type must exceed the configured minimum (points / ATR mult).
+method passesExternal(SwingDet sd, bool isHigh, float price, float atr) =>
+    float minDist = math.max(sd.minDistPts * PT, nz(sd.minDistATR * atr))
+    bool pass = true
+    if minDist > 0 and sd.swings.size() > 0
+        for i = sd.swings.size() - 1 to 0
+            Swing s = sd.swings.get(i)
+            if s.isHigh == isHigh
+                continue
+            pass := math.abs(price - s.price) >= minDist
+            break
+    pass
+
+// Incremental update: called once per new closed bar of the feed; the only
+// newly-confirmable candidate is index n-right (right bars 0..right-1 have
+// closed). Warmup on long histories happens naturally bar by bar.
+method update(SwingDet sd, Feed f) =>
+    int n = f.size() - 1
+    int c = n - swRight
+    if c - swLeft >= 0
+        float hC = f.h.get(c)
+        float lC = f.l.get(c)
+        bool isPH = true
+        bool isPL = true
+        for i = 1 to swLeft
+            if f.h.get(c - i) > hC
+                isPH := false
+            if f.l.get(c - i) < lC
+                isPL := false
+        for i = 1 to swRight
+            if f.h.get(c + i) >= hC
+                isPH := false
+            if f.l.get(c + i) <= lC
+                isPL := false
+        if isPH
+            Swing sp = Swing.new(true, hC, f.t.get(c), f.t.get(n), not sd.passesExternal(true, hC, f.atr))
+            sd.swings.push(sp)
+            if showSwings
+                label.new(sp.t * 1000, hC, "•H", xloc = xloc.bar_time, style = label.style_label_down, color = color.new(color.gray, 60), textcolor = color.silver, size = size.tiny)
+        if isPL
+            Swing sp = Swing.new(false, lC, f.t.get(c), f.t.get(n), not sd.passesExternal(false, lC, f.atr))
+            sd.swings.push(sp)
+            if showSwings
+                label.new(sp.t * 1000, lC, "•L", xloc = xloc.bar_time, style = label.style_label_up, color = color.new(color.gray, 60), textcolor = color.silver, size = size.tiny)
+        if sd.swings.size() > 400
+            sd.swings.shift()
+
+// ======================= STRUCTURE ENGINE ============================
+// Mirror of CStructureEngine: reference high/low = most recent confirmed,
+// unbroken, EXTERNAL swing; CLOSE_ONLY default (wick-only breach only
+// marks the swing swept); CHOCH vs BOS decided from the bias state
+// machine (NEUTRAL/BULLISH/BEARISH/TRANSITIONAL with direction memory).
+type StructEng
+    int  bias = BIAS_NEUTRAL
+    bool transitionBullish = false
+    StructEvent ev              // last event; `valid` until consumed
+    bool newEventThisBar = false
+
+f_newStructEng() =>
+    StructEng.new(ev = StructEvent.new())
+
+method consumeEvent(StructEng se) =>
+    se.ev.valid := false
+
+method update(StructEng se, Feed f, SwingDet sd, bool isHtf) =>
+    se.newEventThisBar := false
+    int n = f.size() - 1
+    if n >= 0
+        // reference swings
+        Swing refH = na
+        Swing refL = na
+        int seenH = 0
+        if sd.swings.size() > 0
+            for i = sd.swings.size() - 1 to 0
+                Swing s = sd.swings.get(i)
+                if na(refH) and s.isHigh and not s.broken and not s.internal
+                    refH := s
+                if na(refL) and not s.isHigh and not s.broken and not s.internal
+                    refL := s
+                if not na(refH) and not na(refL)
+                    break
+        float buffer = math.max(stBufPts * PT, nz(stBufATR * f.atr))
+        float cl = f.c.get(n)
+        float hi = f.h.get(n)
+        float lo = f.l.get(n)
+        float body = math.abs(cl - f.o.get(n))
+        float dispMin = stReqDisp and stMinDispATR > 0 ? stMinDispATR * nz(f.atr) : 0.0
+        int confirmT = f.t.get(n) + f.tfSec   // SERIES_LASTBAR_DATE equivalent
+        bool eventDone = false
+        // --- bullish break of reference high?
+        if not na(refH)
+            bool closeOk = cl > refH.price + buffer
+            bool breakOk = stBreakMode == 0 ? closeOk : closeOk and hi > refH.price + buffer
+            bool dispFailBull = breakOk and stReqDisp and body < dispMin
+            if breakOk and not dispFailBull
+                se.ev.valid := true
+                se.ev.bullish := true
+                se.ev.isChoch := se.bias == BIAS_BEARISH or (se.bias == BIAS_TRANSITIONAL and not se.transitionBullish)
+                se.ev.level := refH.price
+                se.ev.breakT := f.t.get(n)
+                se.ev.confirmT := confirmT
+                se.ev.breakClose := cl
+                se.ev.body := body
+                sd.markBroken(refH.t, true, confirmT)
+                if se.ev.isChoch
+                    se.bias := BIAS_TRANSITIONAL
+                    se.transitionBullish := true
+                else
+                    se.bias := BIAS_BULLISH
+                se.newEventThisBar := true
+                eventDone := true
+                if showStructure
+                    label.new(se.ev.breakT * 1000, refH.price, (se.ev.isChoch ? "CHOCH" : "BOS") + (isHtf ? " " + tfHTF : ""), xloc = xloc.bar_time, style = label.style_label_down, color = color.new(color.teal, 25), textcolor = color.white, size = size.small)
+            else if not breakOk and hi > refH.price + buffer
+                sd.markSwept(refH.t, true, f.t.get(n))
+        // --- bearish break of reference low? (skipped if a bullish event
+        //     fired this bar — MQL5 returns after the bullish branch)
+        if not eventDone and not na(refL)
+            bool closeOk = cl < refL.price - buffer
+            bool breakOk = stBreakMode == 0 ? closeOk : closeOk and lo < refL.price - buffer
+            bool dispFailBear = breakOk and stReqDisp and body < dispMin
+            if breakOk and not dispFailBear
+                se.ev.valid := true
+                se.ev.bullish := false
+                se.ev.isChoch := se.bias == BIAS_BULLISH or (se.bias == BIAS_TRANSITIONAL and se.transitionBullish)
+                se.ev.level := refL.price
+                se.ev.breakT := f.t.get(n)
+                se.ev.confirmT := confirmT
+                se.ev.breakClose := cl
+                se.ev.body := body
+                sd.markBroken(refL.t, false, confirmT)
+                if se.ev.isChoch
+                    se.bias := BIAS_TRANSITIONAL
+                    se.transitionBullish := false
+                else
+                    se.bias := BIAS_BEARISH
+                se.newEventThisBar := true
+                if showStructure
+                    label.new(se.ev.breakT * 1000, refL.price, (se.ev.isChoch ? "CHOCH" : "BOS") + (isHtf ? " " + tfHTF : ""), xloc = xloc.bar_time, style = label.style_label_up, color = color.new(color.maroon, 25), textcolor = color.white, size = size.small)
+            else if not breakOk and lo < refL.price - buffer
+                sd.markSwept(refL.t, false, f.t.get(n))
+
+// ========================== IDM ENGINE ===============================
+// Mirror of CIDMEngine: IDM = most recent minor 1/1 pivot against the
+// working direction (candidate = previous closed bar, confirmed by the
+// newest closed bar); it rolls forward to each newer minor pivot until
+// cleared (wick by default, or a close beyond, +/- buffer).
+// NOTE: the EA declares IDMMin/MaxPullbackBars but its DetectMinorPivots
+// does not apply them; the indicator mirrors the CODE (see parity doc).
+type IDMEng
+    IDMLvl bull
+    IDMLvl bear
+
+f_newIDMEng() =>
+    IDMEng.new(IDMLvl.new(), IDMLvl.new())
+
+method update(IDMEng ie, Feed f) =>
+    if useIDM and f.size() >= 3
+        int n = f.size() - 1
+        float buf = idmBufPts * PT
+        // 1) clear existing IDMs with the newest closed bar first
+        if ie.bull.valid and not ie.bull.cleared and f.t.get(n) > ie.bull.t
+            bool wickThrough = f.l.get(n) < ie.bull.price - buf
+            bool closeThrough = f.c.get(n) < ie.bull.price - buf
+            if (idmBreakMode == 0 and wickThrough) or (idmBreakMode == 1 and closeThrough)
+                ie.bull.cleared := true
+                ie.bull.clearT := f.t.get(n)
+        if ie.bear.valid and not ie.bear.cleared and f.t.get(n) > ie.bear.t
+            bool wickThrough = f.h.get(n) > ie.bear.price + buf
+            bool closeThrough = f.c.get(n) > ie.bear.price + buf
+            if (idmBreakMode == 0 and wickThrough) or (idmBreakMode == 1 and closeThrough)
+                ie.bear.cleared := true
+                ie.bear.clearT := f.t.get(n)
+        // 2) roll IDM forward to any newer minor (1/1) pullback pivot
+        int c = n - 1
+        bool isLowPivot = f.l.get(c) < f.l.get(c - 1) and f.l.get(c) < f.l.get(n)
+        bool isHighPivot = f.h.get(c) > f.h.get(c - 1) and f.h.get(c) > f.h.get(n)
+        if isLowPivot
+            ie.bull.valid := true
+            ie.bull.bullish := true
+            ie.bull.price := f.l.get(c)
+            ie.bull.t := f.t.get(c)
+            ie.bull.cleared := false
+            ie.bull.clearT := 0
+        if isHighPivot
+            ie.bear.valid := true
+            ie.bear.bullish := false
+            ie.bear.price := f.h.get(c)
+            ie.bear.t := f.t.get(c)
+            ie.bear.cleared := false
+            ie.bear.clearT := 0
+
+// Confirmed = an IDM for the direction formed and cleared at/after `since`.
+// Always passes when the module is disabled (mirror of ConfirmedFor()).
+method confirmedFor(IDMEng ie, bool bullish, int since) =>
+    not useIDM ? true :
+     bullish ? ie.bull.valid and ie.bull.cleared and ie.bull.clearT >= since :
+     ie.bear.valid and ie.bear.cleared and ie.bear.clearT >= since
+
+// ========================== POI ENGINE ===============================
+// Mirror of CPOIEngine (POI_LAST_OPPOSING_CANDLE): after a confirmed HTF
+// BOS/CHOCH, walk back from the breaking candle to the last opposing
+// candle of the displacement leg; build the zone per POIZoneMode; track
+// expiry / visit-based mitigation / distal close-through invalidation.
+var array<box> poiHistory = array.new<box>()
+
+f_poiColor(POI p) =>
+    // Visual states: fresh / touched / mitigated-stale / invalidated
+    color base = p.bullish ? color.green : color.red
+    p.invalidated ? color.new(color.gray, 82) :
+     p.mitigations > 1 ? color.new(base, 85) :
+     p.touched ? color.new(base, 78) : color.new(base, 70)
+
+method refreshBox(POI p) =>
+    if showPOI and not na(p.bx)
+        p.bx.set_bgcolor(f_poiColor(p))
+        p.bx.set_border_color(p.invalidated ? color.new(color.gray, 55) : color.new(p.bullish ? color.green : color.red, 35))
+
+type POIEng
+    POI poi
+    bool createdThisBar = false
+    bool touchedThisBar = false
+    bool invalidatedThisBar = false
+
+f_newPOIEng() =>
+    POIEng.new(POI.new())
+
+method invalidate(POIEng pe, string reason) =>
+    if pe.poi.active
+        pe.poi.active := false
+        pe.poi.invalidated := true
+        pe.invalidatedThisBar := true
+        pe.poi.refreshBox()
+
+// Create a POI from a confirmed HTF structure event. Returns success.
+method createFromEvent(POIEng pe, StructEvent ev, Feed f) =>
+    bool ok = false
+    int bIdx = f.indexOfTime(ev.breakT)
+    if bIdx >= 0 and f.size() >= 5
+        // last opposing candle: scan back (older) from the breaking candle
+        int oppIdx = -1
+        int oldest = math.max(1, bIdx - 30)          // MQL5 bound: break_idx+30, i < copied-1
+        for j = bIdx to oldest
+            bool candleBear = f.c.get(j) < f.o.get(j)
+            if ev.bullish and candleBear
+                oppIdx := j
+                break
+            if not ev.bullish and f.c.get(j) > f.o.get(j)
+                oppIdx := j
+                break
+        int dispIdx = oppIdx + 1                     // first displacement candle (newer)
+        if oppIdx >= 0 and dispIdx <= f.size() - 1
+            POI p = POI.new()
+            p.active := true
+            p.bullish := ev.bullish
+            p.created := f.lastT() + f.tfSec
+            p.srcT := f.t.get(oppIdx)
+            p.source := poiZoneMode == 3 ? "OCL" : "OB"
+            float oo = f.o.get(oppIdx)
+            float oc = f.c.get(oppIdx)
+            float oh = f.h.get(oppIdx)
+            float ol = f.l.get(oppIdx)
+            float bodyHi = math.max(oo, oc)
+            float bodyLo = math.min(oo, oc)
+            if poiZoneMode == 0          // ZONE_FULL_CANDLE
+                p.hi := oh
+                p.lo := ol
+            else if poiZoneMode == 1     // ZONE_BODY_ONLY
+                p.hi := bodyHi
+                p.lo := bodyLo
+            else if poiZoneMode == 2     // ZONE_OPEN_TO_EXTREME
+                p.hi := ev.bullish ? oo : oh
+                p.lo := ev.bullish ? ol : oo
+            else if poiZoneMode == 3     // ZONE_OPEN_CLOSE_LEVEL (OCL band)
+                float lvl = f.o.get(dispIdx)
+                p.hi := lvl + oclBandPts * PT
+                p.lo := lvl - oclBandPts * PT
+            else                         // ZONE_CUSTOM_PERCENTAGE (proximal %)
+                float rng = oh - ol
+                if ev.bullish
+                    p.lo := ol
+                    p.hi := ol + rng * poiCustomPct / 100.0
+                else
+                    p.hi := oh
+                    p.lo := oh - rng * poiCustomPct / 100.0
+            if p.hi < p.lo
+                float tmp = p.hi
+                p.hi := p.lo
+                p.lo := tmp
+            p.invPrice := ev.bullish ? p.lo - poiInvBufPts * PT : p.hi + poiInvBufPts * PT
+            p.expiry := poiMaxAgeBars > 0 ? f.lastT() + poiMaxAgeBars * f.tfSec : 0
+            if showPOI
+                p.bx := box.new(p.srcT * 1000, p.hi, (f.lastT() + f.tfSec * 20) * 1000, p.lo, xloc = xloc.bar_time, bgcolor = f_poiColor(p), border_color = color.new(ev.bullish ? color.green : color.red, 35), text = "POI " + p.source, text_size = size.tiny, text_color = color.new(color.white, 30))
+                poiHistory.push(p.bx)
+                if poiHistory.size() > poiMaxHistory
+                    box.delete(poiHistory.shift())
+            pe.poi := p
+            pe.createdThisBar := true
+            ok := true
+    ok
+
+// Per-closed-POI-TF-bar maintenance: expiry, visit-counted mitigation,
+// close-through invalidation (mirror of CPOIEngine::Update()).
+method maintain(POIEng pe, Feed f) =>
+    if pe.poi.active and f.size() > 0
+        int n = f.size() - 1
+        POI p = pe.poi
+        if p.expiry > 0 and f.t.get(n) >= p.expiry
+            pe.invalidate("expired (age)")
+        else
+            bool inside = f.l.get(n) <= p.hi and f.h.get(n) >= p.lo
+            if inside and not p.wasInside
+                if not p.touched
+                    p.touched := true
+                    p.firstTouch := f.t.get(n)
+                p.mitigations += 1
+                if poiRequireFresh and poiMaxMit > 0 and p.mitigations > poiMaxMit
+                    p.wasInside := inside
+                    pe.invalidate("fully mitigated")
+            if p.active
+                p.wasInside := inside
+                if poiInvalidateOnClose
+                    if p.bullish and f.c.get(n) < p.invPrice
+                        pe.invalidate("close below invalidation")
+                    else if not p.bullish and f.c.get(n) > p.invPrice
+                        pe.invalidate("close above invalidation")
+                p.refreshBox()
+
+// ========================= SESSION ENGINE ============================
+// Strategy clock = the configured IANA timezone (EA: SessionClockMode).
+// Windows use the EA's InWindow semantics: [start, end), midnight wrap,
+// start == end means always-in.
+f_parseSess(string s) =>
+    // "HHMM-HHMM" (an optional ":days" suffix is ignored)
+    string core = array.get(str.split(s, ":"), 0)
+    array<string> parts = str.split(core, "-")
+    int startMin = 0
+    int endMin = 0
+    if parts.size() == 2
+        string a = parts.get(0)
+        string b = parts.get(1)
+        startMin := int(nz(str.tonumber(str.substring(a, 0, 2)))) * 60 + int(nz(str.tonumber(str.substring(a, 2, 4))))
+        endMin := int(nz(str.tonumber(str.substring(b, 0, 2)))) * 60 + int(nz(str.tonumber(str.substring(b, 2, 4))))
+    [startMin, endMin]
+
+[twStartMin, twEndMin] = f_parseSess(tradingWindowSess)
+[asStartMin, asEndMin] = f_parseSess(asiaSess)
+
+f_minuteOfDay(int tSec) =>
+    hour(tSec * 1000, tzInput) * 60 + minute(tSec * 1000, tzInput)
+
+f_inWindow(int mod, int startMin, int endMin) =>
+    startMin == endMin ? true :
+     startMin < endMin ? mod >= startMin and mod < endMin :
+     mod >= startMin or mod < endMin
+
+f_dayKey(int tSec) =>
+    year(tSec * 1000, tzInput) * 10000 + month(tSec * 1000, tzInput) * 100 + dayofmonth(tSec * 1000, tzInput)
+
+// Asia range accumulator. The EA rebuilds from M5 closed bars between the
+// session bounds once per strategy day; here the range accumulates over
+// entry-TF closed bars inside the window and completes on the first bar
+// outside it (equivalent for the default M5 entry TF).
+type AsiaRange
+    float hi = na
+    float lo = na
+    bool building = false
+    bool complete = false
+    int rangeDay = 0
+    int startT = 0
+    int endT = 0
+    bool completedThisBar = false
+
+var AsiaRange asia = AsiaRange.new()
+
+method update(AsiaRange ar, Feed f) =>
+    ar.completedThisBar := false
+    if useAsia and f.size() > 0
+        int n = f.size() - 1
+        int tSec = f.t.get(n)
+        bool inWin = f_inWindow(f_minuteOfDay(tSec), asStartMin, asEndMin)
+        if inWin
+            if not ar.building
+                ar.building := true
+                ar.hi := f.h.get(n)
+                ar.lo := f.l.get(n)
+                ar.startT := tSec
+            else
+                ar.hi := math.max(ar.hi, f.h.get(n))
+                ar.lo := math.min(ar.lo, f.l.get(n))
+            ar.endT := tSec + f.tfSec
+        else if ar.building
+            ar.building := false
+            ar.complete := true
+            ar.rangeDay := f_dayKey(tSec)
+            ar.completedThisBar := true
+            if showSessions
+                box.new(ar.startT * 1000, ar.hi, ar.endT * 1000, ar.lo, xloc = xloc.bar_time, bgcolor = color.new(color.blue, 88), border_color = color.new(color.blue, 60), text = "ASIA", text_size = size.tiny, text_color = color.new(color.blue, 40))
+
+// ======================== LIQUIDITY ENGINE ===========================
+// Mirror of CLiquidityEngine: the level pool is rebuilt every entry-TF
+// closed bar from confirmation-TF swings, equal highs/lows, PDH/PDL,
+// PWH/PWL and the Asia range; sweeps require a minimum breach and (by
+// default) a reclaim close within SweepReclaimBars; swept state persists
+// on the source swing so a rebuilt pool cannot resurrect a taken level.
+type LiqEng
+    array<LiqLvl> levels
+    SweepEv lastSweep
+    bool pendingValid = false
+    LiqLvl pendingLevel = na
+    float pendingExtreme = na
+    int pendingT = 0
+    int pendingAge = 0
+    bool pendingBullish = false
+    bool newSweepThisBar = false
+
+var LiqEng liq = LiqEng.new(array.new<LiqLvl>(), SweepEv.new())
+
+method rebuildLevels(LiqEng le, SwingDet confSwings) =>
+    le.levels.clear()
+    if liqUseSwings
+        for nth = 0 to 19
+            Swing s = confSwings.getByType(true, nth)
+            if na(s)
+                break
+            if not s.broken and not s.swept
+                le.levels.push(LiqLvl.new(s.price, s.t, true, "SWING"))
+        for nth = 0 to 19
+            Swing s = confSwings.getByType(false, nth)
+            if na(s)
+                break
+            if not s.broken and not s.swept
+                le.levels.push(LiqLvl.new(s.price, s.t, false, "SWING"))
+    if liqUseEqual
+        float tol = liqEqlTolPts * PT
+        for nth = 0 to 18
+            Swing a = confSwings.getByType(true, nth)
+            Swing b = confSwings.getByType(true, nth + 1)
+            if na(a) or na(b)
+                break
+            if not a.broken and not b.broken and math.abs(a.price - b.price) <= tol
+                le.levels.push(LiqLvl.new(math.max(a.price, b.price), a.t, true, "EQL"))
+        for nth = 0 to 18
+            Swing a = confSwings.getByType(false, nth)
+            Swing b = confSwings.getByType(false, nth + 1)
+            if na(a) or na(b)
+                break
+            if not a.broken and not b.broken and math.abs(a.price - b.price) <= tol
+                le.levels.push(LiqLvl.new(math.min(a.price, b.price), a.t, false, "EQL"))
+    if liqUseDaily and not na(prevDayHigh)
+        le.levels.push(LiqLvl.new(prevDayHigh, prevDayT, true, "PDH"))
+        le.levels.push(LiqLvl.new(prevDayLow, prevDayT, false, "PDL"))
+    if liqUseWeekly and not na(prevWeekHigh)
+        le.levels.push(LiqLvl.new(prevWeekHigh, prevWeekT, true, "PWH"))
+        le.levels.push(LiqLvl.new(prevWeekLow, prevWeekT, false, "PWL"))
+    if useAsia and asia.complete
+        le.levels.push(LiqLvl.new(asia.hi, asia.startT, true, "ASIA_H"))
+        le.levels.push(LiqLvl.new(asia.lo, asia.startT, false, "ASIA_L"))
+
+method consumeSweep(LiqEng le) =>
+    le.lastSweep.valid := false
+    le.pendingValid := false
+
+// Nearest un-swept opposing liquidity beyond `fromPrice` (TP targeting).
+method nearestTarget(LiqEng le, bool bullish, float fromPrice) =>
+    float best = na
+    if le.levels.size() > 0
+        for i = 0 to le.levels.size() - 1
+            LiqLvl lv = le.levels.get(i)
+            if lv.swept
+                continue
+            if bullish and lv.isHigh and lv.price > fromPrice and (na(best) or lv.price < best)
+                best := lv.price
+            if not bullish and not lv.isHigh and lv.price < fromPrice and (na(best) or lv.price > best)
+                best := lv.price
+    best
+
+f_sweepLabel(SweepEv sw) =>
+    if showSweeps
+        label.new(sw.t * 1000, sw.extreme, "SWEEP " + sw.source + (sw.bullish ? " (sell-side)" : " (buy-side)"), xloc = xloc.bar_time, style = sw.bullish ? label.style_label_up : label.style_label_down, color = color.new(color.orange, 30), textcolor = color.black, size = size.tiny)
+
+// Sweep scan per entry-TF closed bar (mirror of CLiquidityEngine::Update).
+method update(LiqEng le, Feed f, SwingDet confSwings, bool poiValid, bool poiBullish, float poiLo, float poiHi) =>
+    le.newSweepThisBar := false
+    if f.size() > 0
+        le.rebuildLevels(confSwings)
+        int n = f.size() - 1
+        float lo = f.l.get(n)
+        float hi = f.h.get(n)
+        float cl = f.c.get(n)
+        int tN = f.t.get(n)
+        if not poiValid
+            le.pendingValid := false
+        else
+            float breach = math.max(liqSweepMinPts * PT, nz(liqSweepMinATR * f.atr))
+            float maxDist = liqMaxDistPOIPts * PT
+            // --- resolve pending sweep (waiting for reclaim close)
+            bool resolved = false
+            if le.pendingValid
+                le.pendingAge += 1
+                bool reclaimed = le.pendingBullish ? cl > le.pendingLevel.price : cl < le.pendingLevel.price
+                if le.pendingBullish and lo < le.pendingExtreme
+                    le.pendingExtreme := lo
+                if not le.pendingBullish and hi > le.pendingExtreme
+                    le.pendingExtreme := hi
+                if reclaimed
+                    le.lastSweep.valid := true
+                    le.lastSweep.bullish := le.pendingBullish
+                    le.lastSweep.level := le.pendingLevel.price
+                    le.lastSweep.extreme := le.pendingExtreme
+                    le.lastSweep.t := le.pendingT
+                    le.lastSweep.confirmT := tN
+                    le.lastSweep.source := le.pendingLevel.source
+                    le.pendingValid := false
+                    le.newSweepThisBar := true
+                    f_sweepLabel(le.lastSweep)
+                    resolved := true
+                else if le.pendingAge > liqReclaimBars
+                    le.pendingValid := false
+            // --- new breach? (direction follows the POI: buy setups sweep lows)
+            if not resolved
+                for i = 0 to le.levels.size() - 1
+                    LiqLvl lv = le.levels.get(i)
+                    if lv.swept
+                        continue
+                    if poiBullish and not lv.isHigh and lo < lv.price - breach
+                        if maxDist > 0 and lv.price > poiHi + maxDist
+                            continue
+                        lv.swept := true
+                        if lv.source == "SWING" or lv.source == "EQL"
+                            confSwings.markSwept(lv.t, false, tN)
+                        if liqReclaimReq and cl < lv.price
+                            le.pendingValid := true
+                            le.pendingLevel := lv
+                            le.pendingExtreme := lo
+                            le.pendingT := tN
+                            le.pendingAge := 0
+                            le.pendingBullish := true
+                        else
+                            le.lastSweep.valid := true
+                            le.lastSweep.bullish := true
+                            le.lastSweep.level := lv.price
+                            le.lastSweep.extreme := lo
+                            le.lastSweep.t := tN
+                            le.lastSweep.confirmT := tN
+                            le.lastSweep.source := lv.source
+                            le.newSweepThisBar := true
+                            f_sweepLabel(le.lastSweep)
+                        break
+                    if not poiBullish and lv.isHigh and hi > lv.price + breach
+                        if maxDist > 0 and lv.price < poiLo - maxDist
+                            continue
+                        lv.swept := true
+                        if lv.source == "SWING" or lv.source == "EQL"
+                            confSwings.markSwept(lv.t, true, tN)
+                        if liqReclaimReq and cl > lv.price
+                            le.pendingValid := true
+                            le.pendingLevel := lv
+                            le.pendingExtreme := hi
+                            le.pendingT := tN
+                            le.pendingAge := 0
+                            le.pendingBullish := false
+                        else
+                            le.lastSweep.valid := true
+                            le.lastSweep.bullish := false
+                            le.lastSweep.level := lv.price
+                            le.lastSweep.extreme := hi
+                            le.lastSweep.t := tN
+                            le.lastSweep.confirmT := tN
+                            le.lastSweep.source := lv.source
+                            le.newSweepThisBar := true
+                            f_sweepLabel(le.lastSweep)
+                        break
+
+// ==================== QUARTERLY THEORY ENGINE ========================
+// Mirror of CQuarterlyTheoryEngine: pure quarter arithmetic from an
+// anchor on the strategy clock; Q1 range tracked, Q2 manipulation =
+// price exceeding either Q1 extreme; timing FILTER only.
+f_qtCycleMinutes() =>
+    qtMode == 0 ? 1440 : qtMode == 1 ? 360 : qtMode == 2 ? 90 : math.max(4, qtCustomMinutes)
+
+// Returns [quarter 1..4, cycle start (s)] for strategy-clock second-of-day
+// arithmetic (mirror of QuarterOf()).
+f_qtQuarterOf(int tSec) =>
+    int cycleSec = f_qtCycleMinutes() * 60
+    int anchorSec = qtAnchorHour * 3600 + qtAnchorMin * 60
+    int intoDay = f_minuteOfDay(tSec) * 60 + (tSec % 60)
+    int elapsed = intoDay - anchorSec
+    if elapsed < 0
+        elapsed += 86400
+    int intoCycle = elapsed % cycleSec
+    int q = math.min(4, math.max(1, intoCycle / (cycleSec / 4) + 1))
+    [q, tSec - intoCycle]
+
+var array<bool> qtAllowed = array.new<bool>(4, true)
+if barstate.isfirst
+    string csv = str.replace_all(qtAllowedQuarters, " ", "")
+    if csv != ""
+        qtAllowed.fill(false)
+        array<string> parts = str.split(csv, ",")
+        for p in parts
+            int q = int(nz(str.tonumber(p)))
+            if q >= 1 and q <= 4
+                qtAllowed.set(q - 1, true)
+
+type QTEng
+    int cycleStartTracked = 0
+    float q1Hi = 0.0
+    float q1Lo = 0.0
+    bool q1Done = false
+    bool manipSeen = false
+    int lastQuarter = 0
+
+var QTEng qt = QTEng.new()
+
+method update(QTEng qe, Feed f) =>
+    if useQT and f.size() > 0
+        int n = f.size() - 1
+        int nowSec = f.t.get(n) + f.tfSec
+        [q, cycleStart] = f_qtQuarterOf(nowSec)
+        if cycleStart != qe.cycleStartTracked
+            qe.cycleStartTracked := cycleStart
+            qe.q1Hi := 0.0
+            qe.q1Lo := 0.0
+            qe.q1Done := false
+            qe.manipSeen := false
+        if q == 1
+            if qe.q1Hi == 0.0 or f.h.get(n) > qe.q1Hi
+                qe.q1Hi := f.h.get(n)
+            if qe.q1Lo == 0.0 or f.l.get(n) < qe.q1Lo
+                qe.q1Lo := f.l.get(n)
+        else
+            if qe.q1Hi > 0.0
+                qe.q1Done := true
+            if q == 2 and qe.q1Done and not qe.manipSeen
+                if f.h.get(n) > qe.q1Hi or f.l.get(n) < qe.q1Lo
+                    qe.manipSeen := true
+        if showQT and q != qe.lastQuarter and qe.lastQuarter != 0
+            line.new(f.t.get(n) * 1000, low, f.t.get(n) * 1000, high, xloc = xloc.bar_time, extend = extend.both, color = color.new(color.purple, 80), style = line.style_dotted)
+        qe.lastQuarter := q
+
+// Filter: may an entry be taken right now? (mirror of EntryAllowed())
+method entryAllowed(QTEng qe, int nowSec) =>
+    string whyNot = ""
+    bool ok = true
+    if useQT
+        [q, csUnused] = f_qtQuarterOf(nowSec)
+        if not qtAllowed.get(q - 1)
+            ok := false
+            whyNot := "QT quarter Q" + str.tostring(q) + " not in allowed set"
+        else if qtRequireManip and q >= 3 and not qe.manipSeen
+            ok := false
+            whyNot := "QT: no Q2 manipulation evidence this cycle"
+    [ok, whyNot]
+
+// =========================== SMT ENGINE ==============================
+// Mirror of CSMTEngine: mini pivots (wing 2, strict toward newer bars,
+// ties allowed toward older bars) on primary and companion at the SMT
+// timeframe; pivots matched BY TIME within N bars; bullish SMT = primary
+// lower low while the companion fails to confirm (relation-dependent).
+// Missing companion data degrades gracefully and never fabricates
+// confirmation; it blocks only when SMT is required (fail-closed).
+const int SMT_WING = 2   // EA passes pivot_wing = 2
+
+// Most recent pivots (<= 4) of a feed; newest first. Chronological-array
+// translation of FindPivots(): strict vs newer neighbours, >= / <= vs older.
+f_smtFindPivots(Feed f, bool highs) =>
+    array<int> times = array.new<int>()
+    array<float> prices = array.new<float>()
+    int n = f.size() - 1
+    if n >= 2 * SMT_WING
+        int lo = math.max(SMT_WING, n + 1 - smtLookback)
+        for j = n - SMT_WING to lo
+            bool ok = true
+            for k = 1 to SMT_WING
+                if highs
+                    ok := ok and f.h.get(j) > f.h.get(j + k) and f.h.get(j) >= f.h.get(j - k)
+                else
+                    ok := ok and f.l.get(j) < f.l.get(j + k) and f.l.get(j) <= f.l.get(j - k)
+            if ok
+                times.push(f.t.get(j))
+                prices.push(highs ? f.h.get(j) : f.l.get(j))
+                if times.size() >= 4
+                    break
+    [times, prices]
+
+type SMTEng
+    bool companionOk = false
+    bool bullSMT = false
+    bool bearSMT = false
+    int bullSMTT = 0
+    int bearSMTT = 0
+    bool newDivergenceThisBar = false
+
+var SMTEng smt = SMTEng.new()
+
+// Match companion pivots to the two newest primary pivots by time.
+f_smtMatch(array<int> compTimes, int t0, int t1, int maxDtSec) =>
+    int c0 = -1
+    int c1 = -1
+    if compTimes.size() > 0
+        for i = 0 to compTimes.size() - 1
+            if c0 < 0 and math.abs(compTimes.get(i) - t0) <= maxDtSec
+                c0 := i
+            else if c0 >= 0 and c1 < 0 and math.abs(compTimes.get(i) - t1) <= maxDtSec
+                c1 := i
+            if c0 >= 0 and c1 >= 0
+                break
+    [c0, c1]
+
+method update(SMTEng se, Feed fp, Feed fc) =>
+    se.newDivergenceThisBar := false
+    se.companionOk := useSMT and smtSymSet and fc.size() > smtLookback / 2
+    if useSMT and se.companionOk and fp.size() > smtLookback / 2
+        int maxDt = smtMaxDiffBars * fp.tfSec
+        float tolP = smtTolPts * PT
+        float tolC = smtTolPts * nz(smtcMintick, PT)
+        // --- bullish SMT: primary lower low, companion fails to confirm
+        [tpT, tpP] = f_smtFindPivots(fp, false)
+        [tcT, tcP] = f_smtFindPivots(fc, smtInverse)
+        if tpT.size() >= 2 and tcT.size() >= 2
+            bool primaryLL = tpP.get(0) < tpP.get(1) - tolP
+            [c0, c1] = f_smtMatch(tcT, tpT.get(0), tpT.get(1), maxDt)
+            if primaryLL and c0 >= 0 and c1 >= 0
+                bool compFailed = not smtInverse ? tcP.get(c0) >= tcP.get(c1) - tolC : tcP.get(c0) <= tcP.get(c1) + tolC
+                if compFailed and (not se.bullSMT or se.bullSMTT != tpT.get(0))
+                    se.bullSMT := true
+                    se.bullSMTT := tpT.get(0)
+                    se.newDivergenceThisBar := true
+                    if showSMT
+                        label.new(tpT.get(0) * 1000, tpP.get(0), "SMT+", xloc = xloc.bar_time, style = label.style_label_up, color = color.new(color.aqua, 30), textcolor = color.black, size = size.tiny)
+        // --- bearish SMT: primary higher high, companion fails to confirm
+        [tphT, tphP] = f_smtFindPivots(fp, true)
+        [tchT, tchP] = f_smtFindPivots(fc, not smtInverse)
+        if tphT.size() >= 2 and tchT.size() >= 2
+            bool primaryHH = tphP.get(0) > tphP.get(1) + tolP
+            [c0, c1] = f_smtMatch(tchT, tphT.get(0), tphT.get(1), maxDt)
+            if primaryHH and c0 >= 0 and c1 >= 0
+                bool compFailed = not smtInverse ? tchP.get(c0) <= tchP.get(c1) + tolC : tchP.get(c0) >= tchP.get(c1) - tolC
+                if compFailed and (not se.bearSMT or se.bearSMTT != tphT.get(0))
+                    se.bearSMT := true
+                    se.bearSMTT := tphT.get(0)
+                    se.newDivergenceThisBar := true
+                    if showSMT
+                        label.new(tphT.get(0) * 1000, tphP.get(0), "SMT-", xloc = xloc.bar_time, style = label.style_label_down, color = color.new(color.aqua, 30), textcolor = color.black, size = size.tiny)
+
+method hasDivergence(SMTEng se, bool bullish, int since) =>
+    bullish ? se.bullSMT and se.bullSMTT >= since : se.bearSMT and se.bearSMTT >= since
+
+// Gate used by the FSM (mirror of Pass()): pass unless required & absent.
+method pass(SMTEng se, bool bullish, int since) =>
+    not useSMT ? true :
+     not se.companionOk ? not smtRequired :
+     not smtRequired ? true : se.hasDivergence(bullish, since)
+
+// ======================== TRENDLINE ENGINE ===========================
+// Mirror of CTrendlineEngine: anchors on the two most recent confirmed
+// entry-TF pivots of the proper type; anchors are IMMUTABLE (no repaint
+// by pivot relocation); third touch = wick within tolerance, optionally
+// requiring a close back on the trend side; close through breaks it.
+type TLEng
+    Trendline bull
+    Trendline bear
+    bool newThirdTouchThisBar = false
+
+var TLEng tle = TLEng.new(Trendline.new(), Trendline.new())
+
+f_tlValueAt(Trendline tl, int tSec) =>
+    tl.t2 == tl.t1 ? tl.p2 : tl.p1 + (tl.p2 - tl.p1) / (tl.t2 - tl.t1) * (tSec - tl.t1)
+
+method tryBuild(TLEng te, bool bullish, SwingDet sd, Feed f) =>
+    Trendline tl = bullish ? te.bull : te.bear
+    if not tl.valid or tl.broken
+        bool wantHigh = not bullish
+        Swing a = sd.getByType(wantHigh, 0)   // newer
+        Swing b = sd.getByType(wantHigh, 1)   // older
+        if not na(a) and not na(b)
+            int barsBetween = (a.t - b.t) / f.tfSec
+            if barsBetween >= tlMinBars and barsBetween <= tlMaxBars
+                tl.valid := true
+                tl.bullish := bullish
+                tl.t1 := b.t
+                tl.p1 := b.price
+                tl.t2 := a.t
+                tl.p2 := a.price
+                tl.touches := 2
+                tl.thirdTouchT := 0
+                tl.thirdTouchConfirmed := false
+                tl.broken := false
+                if showTL
+                    if not na(tl.ln)
+                        line.delete(tl.ln)
+                    tl.ln := line.new(tl.t1 * 1000, tl.p1, tl.t2 * 1000, tl.p2, xloc = xloc.bar_time, extend = extend.right, color = color.new(bullish ? color.green : color.red, 45), style = line.style_dashed)
+
+method update(TLEng te, Feed f, SwingDet sd) =>
+    te.newThirdTouchThisBar := false
+    if useTL and f.size() > 0
+        te.tryBuild(true, sd, f)
+        te.tryBuild(false, sd, f)
+        int n = f.size() - 1
+        float tol = math.max(tlTolPts * PT, nz(tlTolATR * f.atr))
+        // bullish TL: third touch = closed bar low within tolerance of line
+        if te.bull.valid and not te.bull.broken
+            float lv = f_tlValueAt(te.bull, f.t.get(n))
+            if f.c.get(n) < lv - tol and not tlAllowBroken
+                te.bull.broken := true
+                if not na(te.bull.ln)
+                    te.bull.ln.set_extend(extend.none)
+            else if f.t.get(n) > te.bull.t2 and math.abs(f.l.get(n) - lv) <= tol
+                bool rejected = f.c.get(n) > lv
+                if not tlRequireRejection or rejected
+                    te.bull.touches += 1
+                    te.bull.thirdTouchT := f.t.get(n)
+                    te.bull.thirdTouchConfirmed := true
+                    te.newThirdTouchThisBar := true
+                    if showTL
+                        label.new(f.t.get(n) * 1000, lv, "TL3", xloc = xloc.bar_time, style = label.style_label_up, color = color.new(color.green, 40), textcolor = color.white, size = size.tiny)
+        // bearish TL
+        if te.bear.valid and not te.bear.broken
+            float lv = f_tlValueAt(te.bear, f.t.get(n))
+            if f.c.get(n) > lv + tol and not tlAllowBroken
+                te.bear.broken := true
+                if not na(te.bear.ln)
+                    te.bear.ln.set_extend(extend.none)
+            else if f.t.get(n) > te.bear.t2 and math.abs(f.h.get(n) - lv) <= tol
+                bool rejected = f.c.get(n) < lv
+                if not tlRequireRejection or rejected
+                    te.bear.touches += 1
+                    te.bear.thirdTouchT := f.t.get(n)
+                    te.bear.thirdTouchConfirmed := true
+                    te.newThirdTouchThisBar := true
+                    if showTL
+                        label.new(f.t.get(n) * 1000, lv, "TL3", xloc = xloc.bar_time, style = label.style_label_down, color = color.new(color.red, 40), textcolor = color.white, size = size.tiny)
+
+// Gate for the FSM (mirror of Pass()).
+method pass(TLEng te, bool bullish, int since) =>
+    not useTL ? true :
+     bullish ? te.bull.valid and te.bull.thirdTouchConfirmed and te.bull.thirdTouchT >= since :
+     te.bear.valid and te.bear.thirdTouchConfirmed and te.bear.thirdTouchT >= since
+
+// ======================= ENTRY ZONE ENGINE ===========================
+// Mirror of CEntryZoneEngine::BuildFromShift: candidates built from the
+// confirmed LTF structure shift — Engulfing OB (last opposing candle,
+// engulfed by the shift candle or out-bodied per ratio), OCL (open of
+// the first displacement candle ± band), RBS/SBR (broken level ± band);
+// BEST_CONFLUENCE priority EOB → OCL → RBS/SBR.
+f_ezEngulfs(float aO, float aH, float aL, float aC, float bO, float bH, float bL, float bC) =>
+    ezEngulfMode == 0 ?
+     math.max(bO, bC) >= math.max(aO, aC) and math.min(bO, bC) <= math.min(aO, aC) :
+     bH >= aH and bL <= aL
+
+f_ezBuildFromShift(StructEvent ev, Feed f) =>
+    EZone chosen = EZone.new()
+    int bIdx = f.indexOfTime(ev.breakT)
+    if bIdx >= 0 and f.size() >= 5
+        int n = f.size() - 1
+        // --- candidate: engulfing order block
+        EZone eob = EZone.new()
+        if ezUseEOB and (ezMode == 2 or ezMode == 3)
+            int oldest = math.max(1, bIdx - 15)
+            for j = bIdx - 1 to oldest
+                bool opp = ev.bullish ? f.c.get(j) < f.o.get(j) : f.c.get(j) > f.o.get(j)
+                if not opp
+                    continue
+                float oppBody = math.abs(f.c.get(j) - f.o.get(j))
+                float shiftBody = math.abs(f.c.get(bIdx) - f.o.get(bIdx))
+                bool engulfed = f_ezEngulfs(f.o.get(j), f.h.get(j), f.l.get(j), f.c.get(j), f.o.get(bIdx), f.h.get(bIdx), f.l.get(bIdx), f.c.get(bIdx)) or (oppBody > 0 and shiftBody / oppBody >= ezMinEngulfRatio)
+                if engulfed
+                    eob.valid := true
+                    eob.kind := "EOB"
+                    eob.hi := ev.bullish ? math.max(f.o.get(j), f.c.get(j)) : f.h.get(j)
+                    eob.lo := ev.bullish ? f.l.get(j) : math.min(f.o.get(j), f.c.get(j))
+                    eob.created := f.t.get(n)
+                break   // only the LAST opposing candle qualifies
+        // --- candidate: OCL (open of first displacement candle)
+        EZone ocl = EZone.new()
+        if ezUseOCL and (ezMode == 0 or ezMode == 3)
+            int dispIdx = bIdx
+            int oldest = math.max(1, bIdx - 15)
+            for j = bIdx - 1 to oldest
+                bool opp = ev.bullish ? f.c.get(j) < f.o.get(j) : f.c.get(j) > f.o.get(j)
+                if opp
+                    dispIdx := j + 1
+                    break
+            float lvl = f.o.get(dispIdx)
+            ocl.valid := true
+            ocl.kind := "OCL"
+            ocl.hi := lvl + oclBandPts * PT
+            ocl.lo := lvl - oclBandPts * PT
+            ocl.created := f.t.get(n)
+        // --- candidate: RBS/SBR (broken structure level retest)
+        EZone brk = EZone.new()
+        if ezUseRBS and (ezMode == 1 or ezMode == 3)
+            brk.valid := true
+            brk.kind := ev.bullish ? "RBS" : "SBR"
+            brk.hi := ev.level + ezRetestTolPts * PT
+            brk.lo := ev.level - ezRetestTolPts * PT
+            brk.created := f.t.get(n)
+        // --- select
+        chosen := ezMode == 2 ? eob : ezMode == 0 ? ocl : ezMode == 1 ? brk : eob.valid ? eob : ocl.valid ? ocl : brk
+        if chosen.valid
+            chosen.expiry := f.t.get(n) + math.min(ezExpiryBars, ezMaxRetestBars) * f.tfSec
+    chosen
+
+// ==================== ENGINE INSTANCES (wired) =======================
+// EA wiring: HTF swings+structure on the POI TF, confirmation swings on
+// the confirmation TF (liquidity pool), LTF swings+structure+IDM+zones
+// on the entry TF. The entry-TF swing detector uses NO external filter
+// (the EA passes 0/0 for it).
+var SwingDet htfSwings  = f_newSwingDet(swMinDistPts, swMinDistATR)
+var SwingDet confSwings = f_newSwingDet(swMinDistPts, swMinDistATR)
+var SwingDet ltfSwings  = f_newSwingDet(0.0, 0.0)
+var StructEng htfStruct = f_newStructEng()
+var StructEng ltfStruct = f_newStructEng()
+var IDMEng idm          = f_newIDMEng()
+var POIEng poiEng       = f_newPOIEng()
+var array<box> ezHistory = array.new<box>()
+var array<line> sigLines = array.new<line>()
+var array<label> sigLabels = array.new<label>()
+
+// ========================= STATE MACHINE =============================
+// Mirror of CSetupStateMachine. One setup at a time; no stage skipping;
+// every event must confirm at/after its predecessor's timestamp; stale
+// events are never reused. The indicator follows the EA's SIGNAL_ONLY
+// path: a confirmed signal consumes the setup and starts the cooldown.
+type FSM
+    int state = ST_IDLE
+    bool bullish = true
+    string setupId = ""
+    POI poi
+    SweepEv sweep
+    StructEvent shift
+    EZone zone
+    int poiTouchT = 0
+    int barsInState = 0
+    int cooldownLeft = 0
+    string lastReject = "NONE"
+    string lastRejectDetail = ""
+    // last confirmed signal (dashboard / JSON / drawings)
+    bool sigValid = false
+    bool sigBullish = false
+    float sigEntry = na
+    float sigSL = na
+    float sigTP = na
+    float sigRR = na
+    string sigSetupId = ""
+    int sigT = 0
+    // per-step event flags (read by alerts after the step)
+    bool evLong = false
+    bool evShort = false
+    bool evLongInval = false
+    bool evShortInval = false
+    bool evPOIActivated = false
+    bool evZoneActivated = false
+
+f_newFSM() =>
+    FSM.new(poi = POI.new(), sweep = SweepEv.new(), shift = StructEvent.new(), zone = EZone.new())
+
+var FSM fsm = f_newFSM()
+
+method go(FSM m, int next, string reason) =>
+    if debugMode and entFeed.size() > 0
+        label.new(entFeed.lastT() * 1000, entFeed.lastC(), f_stateName(m.state) + " → " + f_stateName(next) + "\n" + reason + (m.setupId != "" ? "\n" + m.setupId : ""), xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.navy, 40), textcolor = color.white, size = size.tiny)
+    m.state := next
+    m.barsInState := 0
+
+method noteReject(FSM m, string code, string detail) =>
+    m.lastReject := code
+    m.lastRejectDetail := detail
+
+method invalidate(FSM m, string code, string reason) =>
+    m.noteReject(code, reason)
+    m.cooldownLeft := cooldownBars
+    if code != "NONE"          // a consumed signal is not an "invalidation" alert
+        if m.bullish
+            m.evLongInval := true
+        else
+            m.evShortInval := true
+    m.go(ST_SETUP_INVALIDATED, reason)
+    m.go(ST_COOLDOWN, "post-invalidation cooldown")
+
+method resetSetup(FSM m, string reason) =>
+    m.poi := POI.new()
+    m.sweep := SweepEv.new()
+    m.shift := StructEvent.new()
+    m.zone := EZone.new()
+    m.setupId := ""
+    m.poiTouchT := 0
+    m.go(ST_IDLE, reason)
+
+method buildSetupId(FSM m) =>
+    string sym3 = str.substring(syminfo.ticker, 0, math.min(3, str.length(syminfo.ticker)))
+    m.setupId := (m.bullish ? "B" : "S") + sym3 + "-" + str.tostring(m.poi.srcT) + "-" + str.tostring(m.sweep.t)
+
+// Mirror of LimitPriceFromZone().
+method limitPriceFromZone(FSM m) =>
+    float hi = m.zone.hi
+    float lo = m.zone.lo
+    entryMethod == 1 ? (m.bullish ? hi : lo) :
+     entryMethod == 2 ? (hi + lo) / 2.0 :
+     entryMethod == 3 ? (m.bullish ? lo : hi) :
+     entryMethod == 4 ? (m.bullish ? hi - (hi - lo) * entryZonePct / 100.0 : lo + (hi - lo) * entryZonePct / 100.0) : 0.0
+
+// Mirror of ComputeSLTP(). Returns [rejectCode, sl, tp, rr, detail].
+method computeSLTP(FSM m, float entryRef, float atr) =>
+    float buffer = math.max(slBufPts * PT, nz(slBufATR * atr))
+    float protective = 0.0
+    float sl = na
+    if m.bullish
+        protective := slMode == 0 ? m.sweep.extreme :
+         slMode == 1 ? m.poi.lo :
+         slMode == 2 ? m.zone.lo :
+         slMode == 3 ? m.shift.level :
+         slMode == 4 ? entryRef - slAtrMult * nz(atr) + buffer :
+         math.min(m.sweep.extreme, math.min(m.zone.valid ? m.zone.lo : m.sweep.extreme, m.poi.active ? m.poi.lo : m.sweep.extreme))
+        sl := protective - buffer
+    else
+        protective := slMode == 0 ? m.sweep.extreme :
+         slMode == 1 ? m.poi.hi :
+         slMode == 2 ? m.zone.hi :
+         slMode == 3 ? m.shift.level :
+         slMode == 4 ? entryRef + slAtrMult * nz(atr) - buffer :
+         math.max(m.sweep.extreme, math.max(m.zone.valid ? m.zone.hi : m.sweep.extreme, m.poi.active ? m.poi.hi : m.sweep.extreme))
+        sl := protective + buffer
+    sl := f_norm(sl)
+    float stopDist = math.abs(entryRef - sl)
+    string code = "NONE"
+    string detail = ""
+    if nz(atr) > 0
+        if rejectStopNarrow and minStopATR > 0 and stopDist < minStopATR * atr
+            code := "STOP_TOO_CLOSE"
+            detail := "stop " + f_fmt(stopDist) + " < " + str.tostring(minStopATR) + " ATR"
+        else if rejectStopWide and maxStopATR > 0 and stopDist > maxStopATR * atr
+            code := "STOP_TOO_WIDE"
+            detail := "stop " + f_fmt(stopDist) + " > " + str.tostring(maxStopATR) + " ATR"
+    float tp = na
+    float finalRR = na
+    if code == "NONE"
+        tp := 0.0
+        if tpMode == 1 or tpMode == 2      // external liquidity / previous H-L
+            float target = liq.nearestTarget(m.bullish, entryRef)
+            if not na(target)
+                float rr = math.abs(target - entryRef) / stopDist
+                if rr >= minRR
+                    tp := target
+        if tp == 0.0                       // fixed RR (also the liquidity fallback)
+            tp := m.bullish ? entryRef + targetRR * stopDist : entryRef - targetRR * stopDist
+        tp := f_norm(tp)
+        finalRR := math.abs(tp - entryRef) / stopDist
+        if finalRR < minRR
+            code := "RR_TOO_LOW"
+            detail := "RR " + str.tostring(finalRR, "#.##") + " < minimum " + str.tostring(minRR)
+    [code, sl, tp, finalRR, detail]
+
+// Mirror of FiltersPass(): session window → QT → SMT (required) → TL.
+method filtersPass(FSM m, int nowSec) =>
+    string code = "NONE"
+    string detail = ""
+    bool windowOpen = not useTradingWindow or f_inWindow(f_minuteOfDay(nowSec), twStartMin, twEndMin)
+    if not windowOpen
+        code := "SESSION_BLOCKED"
+        detail := "outside trading window"
+    if code == "NONE" and useQT
+        [qtOk, qtWhy] = qt.entryAllowed(nowSec)
+        if not qtOk
+            code := "QT_BLOCKED"
+            detail := qtWhy
+    if code == "NONE" and smtRequired and not smt.pass(m.bullish, m.sweep.confirmT)
+        code := "SMT_NOT_CONFIRMED"
+        detail := "SMT divergence required but absent"
+    if code == "NONE" and useTL and not tle.pass(m.bullish, m.sweep.confirmT)
+        code := "TRENDLINE_NOT_CONFIRMED"
+        detail := "no confirmed third trendline touch"
+    [code, detail]
+
+f_pruneSignalDrawings() =>
+    int capLines = math.max(6, maxHistObjects / 4)
+    while sigLines.size() > capLines
+        line.delete(sigLines.shift())
+    int capLabels = math.max(2, maxHistObjects / 12)
+    while sigLabels.size() > capLabels
+        label.delete(sigLabels.shift())
+
+// Draw theoretical Entry/SL/TP after a confirmed signal.
+method drawSignal(FSM m, Feed f) =>
+    if showEntrySLTP
+        int t1 = f.lastT() * 1000
+        int t2 = (f.lastT() + sltpExtendBars * f.tfSec) * 1000
+        sigLines.push(line.new(t1, m.sigEntry, t2, m.sigEntry, xloc = xloc.bar_time, color = color.new(color.blue, 20), width = 2))
+        sigLines.push(line.new(t1, m.sigSL, t2, m.sigSL, xloc = xloc.bar_time, color = color.new(color.red, 20), style = line.style_dashed))
+        sigLines.push(line.new(t1, m.sigTP, t2, m.sigTP, xloc = xloc.bar_time, color = color.new(color.green, 20), style = line.style_dashed))
+        string riskTxt = ""
+        if showRiskInfo
+            float stopDist = math.abs(m.sigEntry - m.sigSL)
+            float tgtDist = math.abs(m.sigTP - m.sigEntry)
+            riskTxt := "\nstop " + f_fmt(stopDist) + " | target " + f_fmt(tgtDist) + " | " + str.tostring(m.sigRR, "#.##") + "R"
+            if hypAccount > 0 and hypRiskPct > 0 and stopDist > 0
+                float riskMoney = hypAccount * hypRiskPct / 100.0
+                riskTxt += "\n~risk " + str.tostring(riskMoney, "#.##") + " (educational estimate — not broker-validated position sizing)"
+        sigLabels.push(label.new(t1, m.sigEntry, (m.sigBullish ? "LONG " : "SHORT ") + m.sigSetupId + "\nE " + f_fmt(m.sigEntry) + " SL " + f_fmt(m.sigSL) + " TP " + f_fmt(m.sigTP) + riskTxt, xloc = xloc.bar_time, style = m.sigBullish ? label.style_label_upper_left : label.style_label_lower_left, color = color.new(m.sigBullish ? color.green : color.red, 15), textcolor = color.white, size = size.small))
+        f_pruneSignalDrawings()
+
+// Mirror of EmitSignal(): filters → entry reference → SL/TP → signal.
+// The market-entry reference uses the entry-TF close as the live bid/ask
+// proxy (indicators have no broker tape) — documented in the parity doc.
+method emitSignal(FSM m, Feed f) =>
+    bool ready = false
+    int n = f.size() - 1
+    int nowSec = f.t.get(n) + f.tfSec
+    [fCode, fDetail] = m.filtersPass(nowSec)
+    if fCode != "NONE"
+        m.noteReject(fCode, fDetail)
+    else
+        float entryRef = entryMethod == 0 ? f.c.get(n) : m.limitPriceFromZone()
+        if entryRef > 0
+            [sCode, sl, tp, rr, sDetail] = m.computeSLTP(entryRef, f.atr)
+            if sCode != "NONE"
+                m.noteReject(sCode, sDetail)
+                // structural rejections end the setup; RR may improve later
+                if sCode == "STOP_TOO_WIDE" or sCode == "STOP_TOO_CLOSE"
+                    m.invalidate(sCode, sDetail)
+            else
+                m.sigValid := true
+                m.sigBullish := m.bullish
+                m.sigEntry := f_norm(entryRef)
+                m.sigSL := sl
+                m.sigTP := tp
+                m.sigRR := rr
+                m.sigSetupId := m.setupId
+                m.sigT := nowSec
+                if m.bullish
+                    m.evLong := true
+                else
+                    m.evShort := true
+                m.drawSignal(f)
+                ready := true
+    ready
+
+// The main advance — mirror of OnEntryBarClosed(), called once per new
+// CLOSED entry-TF bar after every engine was updated for that bar.
+method step(FSM m, Feed f) =>
+    m.barsInState += 1
+    int n = f.size() - 1
+    int nowSec = f.t.get(n) + f.tfSec
+    // --- POI touch (EA: tick-level OnTick; here: closed-bar overlap).
+    //     +1s on the touch time keeps the EA's ordering guarantee that a
+    //     sweep confirming on the touch bar itself does not count.
+    if m.state == ST_WAITING_FOR_POI_TOUCH and m.poi.active
+        if f.l.get(n) <= m.poi.hi and f.h.get(n) >= m.poi.lo
+            m.poiTouchT := f.t.get(n) + 1
+            m.evPOIActivated := true
+            m.go(ST_POI_ACTIVE, "price touched POI")
+    // --- global maintenance -----------------------------------------
+    bool aborted = false
+    if m.state >= ST_HTF_POI_IDENTIFIED and m.state <= ST_WAITING_FOR_ENTRY_RETRACE
+        if not poiEng.poi.active or poiEng.poi.bullish != m.bullish
+            m.invalidate("POI_INVALIDATED", "active POI lost/invalidated")
+            aborted := true
+        else
+            m.poi := poiEng.poi.copy()
+    if not aborted and m.state >= ST_LIQUIDITY_SWEPT and m.state <= ST_ENTRY_READY and m.sweep.valid
+        if m.bullish and f.c.get(n) < m.sweep.extreme
+            m.invalidate("SETUP_EXPIRED", "close below sweep extreme")
+            aborted := true
+        else if not m.bullish and f.c.get(n) > m.sweep.extreme
+            m.invalidate("SETUP_EXPIRED", "close above sweep extreme")
+            aborted := true
+    if not aborted and m.state >= ST_LIQUIDITY_SWEPT and m.state <= ST_ENTRY_READY and setupExpiryBars > 0 and m.sweep.valid
+        int age = (nowSec - m.sweep.confirmT) / f.tfSec
+        if age > setupExpiryBars
+            m.invalidate("SETUP_EXPIRED", "setup expired after sweep")
+            aborted := true
+    // --- state dispatch ---------------------------------------------
+    if not aborted
+        if m.state == ST_COOLDOWN
+            m.cooldownLeft -= 1
+            if m.cooldownLeft <= 0
+                m.resetSetup("cooldown finished")
+        else if m.state == ST_IDLE
+            int bias = htfStruct.bias
+            if bias == BIAS_BULLISH
+                m.bullish := true
+                m.go(ST_HTF_BIAS_ESTABLISHED, "HTF bias bullish")
+            else if bias == BIAS_BEARISH
+                m.bullish := false
+                m.go(ST_HTF_BIAS_ESTABLISHED, "HTF bias bearish")
+            else if allowCounterTrend and bias == BIAS_TRANSITIONAL and htfStruct.ev.valid
+                m.bullish := htfStruct.ev.bullish
+                m.go(ST_HTF_BIAS_ESTABLISHED, "transitional bias (counter-trend allowed)")
+            else
+                m.noteReject("NO_HTF_BIAS", "bias " + f_biasName(bias))
+        else if m.state == ST_HTF_BIAS_ESTABLISHED
+            int bias = htfStruct.bias
+            if (m.bullish and bias == BIAS_BEARISH) or (not m.bullish and bias == BIAS_BULLISH)
+                m.resetSetup("bias flipped")
+            else if poiEng.poi.active and poiEng.poi.bullish == m.bullish
+                m.poi := poiEng.poi.copy()
+                m.go(ST_HTF_POI_IDENTIFIED, "fresh POI available")
+                m.go(ST_WAITING_FOR_POI_TOUCH, "arming touch monitor")
+            else
+                m.noteReject("NO_VALID_POI", "no active POI for direction")
+        else if m.state == ST_POI_ACTIVE
+            if poiTouchTimeoutBars > 0 and m.barsInState > poiTouchTimeoutBars
+                m.invalidate("SETUP_EXPIRED", "POI active timeout")
+            else if liq.lastSweep.valid and liq.lastSweep.bullish == m.bullish and liq.lastSweep.confirmT >= m.poiTouchT
+                m.sweep := liq.lastSweep.copy()
+                liq.consumeSweep()
+                m.buildSetupId()
+                m.go(ST_LIQUIDITY_SWEPT, "liquidity sweep " + m.sweep.source)
+            else
+                m.noteReject("NO_LIQUIDITY_SWEEP", "waiting for sweep")
+        else if m.state == ST_LIQUIDITY_SWEPT
+            if ltfStruct.ev.valid and ltfStruct.ev.bullish == m.bullish and ltfStruct.ev.confirmT >= m.sweep.confirmT
+                m.shift := ltfStruct.ev.copy()
+                ltfStruct.consumeEvent()
+                m.go(ST_LTF_STRUCTURE_SHIFT_CONFIRMED, m.shift.isChoch ? "LTF CHOCH confirmed" : "LTF BOS confirmed")
+            else
+                m.noteReject("NO_STRUCTURE_SHIFT", "waiting for LTF shift")
+        else if m.state == ST_LTF_STRUCTURE_SHIFT_CONFIRMED
+            if not useIDM or idm.confirmedFor(m.bullish, m.sweep.confirmT)
+                m.go(ST_IDM_CONFIRMED, useIDM ? "IDM cleared" : "IDM check disabled")
+            else
+                m.noteReject("IDM_NOT_CONFIRMED", "IDM not yet cleared")
+        else if m.state == ST_IDM_CONFIRMED
+            EZone z = f_ezBuildFromShift(m.shift, f)
+            if not z.valid
+                m.invalidate("ENTRY_ZONE_NOT_REACHED", "no entry zone derivable")
+            else
+                m.zone := z
+                m.evZoneActivated := true
+                if showEntryZones
+                    m.zone.bx := box.new(f.lastT() * 1000, z.hi, z.expiry * 1000, z.lo, xloc = xloc.bar_time, bgcolor = color.new(m.bullish ? color.lime : color.orange, 82), border_color = color.new(m.bullish ? color.lime : color.orange, 40), text = z.kind, text_size = size.tiny, text_color = color.new(color.white, 30))
+                    ezHistory.push(m.zone.bx)
+                    if ezHistory.size() > poiMaxHistory
+                        box.delete(ezHistory.shift())
+                if entryMethod == 0
+                    m.go(ST_WAITING_FOR_ENTRY_RETRACE, "waiting for retrace into zone")
+                else
+                    m.go(ST_ENTRY_READY, "limit order at zone")
+                    if m.emitSignal(f)
+                        m.invalidate("NONE", "signal emitted: setup consumed")
+        else if m.state == ST_WAITING_FOR_ENTRY_RETRACE
+            if m.zone.expiry > 0 and nowSec >= m.zone.expiry
+                m.invalidate("ENTRY_ZONE_NOT_REACHED", "entry zone expired")
+            else
+                bool touched = f.l.get(n) <= m.zone.hi and f.h.get(n) >= m.zone.lo
+                if not touched
+                    m.noteReject("ENTRY_ZONE_NOT_REACHED", "no retrace yet")
+                else
+                    float px = f.c.get(n)   // live bid/ask proxy
+                    float edge = m.bullish ? m.zone.hi : m.zone.lo
+                    if maxEntryDistPts > 0 and math.abs(px - edge) > maxEntryDistPts * PT
+                        m.noteReject("ENTRY_ZONE_NOT_REACHED", "price ran too far from zone")
+                    else
+                        m.go(ST_ENTRY_READY, "retrace into zone confirmed")
+                        if m.emitSignal(f)
+                            m.invalidate("NONE", "signal emitted: setup consumed")
+        else if m.state == ST_ENTRY_READY
+            // earlier attempt hit a transient filter — retry until expiry
+            if m.emitSignal(f)
+                m.invalidate("NONE", "signal emitted: setup consumed")
+
+// ===================== PER-BAR ORCHESTRATION =========================
+// Mirror of the EA OnTick ordering: POI-TF close → confirmation-TF close
+// → SMT-TF close → entry-TF close (session → LTF swings → LTF structure
+// → IDM → QT → TL → liquidity sweep scan → FSM advance).
+// Reset per-bar event flags first (engines run conditionally).
+htfStruct.newEventThisBar := false
+ltfStruct.newEventThisBar := false
+liq.newSweepThisBar := false
+smt.newDivergenceThisBar := false
+tle.newThirdTouchThisBar := false
+poiEng.createdThisBar := false
+poiEng.invalidatedThisBar := false
+asia.completedThisBar := false
+fsm.evLong := false
+fsm.evShort := false
+fsm.evLongInval := false
+fsm.evShortInval := false
+fsm.evPOIActivated := false
+fsm.evZoneActivated := false
+
+if htfFeed.isNew
+    htfSwings.update(htfFeed)
+    htfStruct.update(htfFeed, htfSwings, true)
+    // Only rebuild the POI when no setup is beyond the POI stage (EA rule);
+    // the HTF event stays unconsumed until a POI is successfully built.
+    if htfStruct.ev.valid and (fsm.state <= ST_WAITING_FOR_POI_TOUCH or fsm.state == ST_COOLDOWN)
+        if poiEng.createFromEvent(htfStruct.ev, htfFeed)
+            htfStruct.consumeEvent()
+    poiEng.maintain(htfFeed)
+
+if confFeed.isNew
+    confSwings.update(confFeed)
+
+if useSMT and smtpFeed.isNew
+    smt.update(smtpFeed, smtcFeed)
+
+if entFeed.isNew
+    asia.update(entFeed)
+    ltfSwings.update(entFeed)
+    ltfStruct.update(entFeed, ltfSwings, false)
+    idm.update(entFeed)
+    qt.update(entFeed)
+    tle.update(entFeed, ltfSwings)
+    bool hasPoi = poiEng.poi.active
+    liq.update(entFeed, confSwings, hasPoi, hasPoi ? poiEng.poi.bullish : true, hasPoi ? poiEng.poi.lo : 0.0, hasPoi ? poiEng.poi.hi : 0.0)
+    fsm.step(entFeed)
+
+// =========================== ALERTS ==================================
+bool newBOSEvent = (htfStruct.newEventThisBar and not htfStruct.ev.isChoch) or (ltfStruct.newEventThisBar and not ltfStruct.ev.isChoch)
+bool newCHOCHEvent = (htfStruct.newEventThisBar and htfStruct.ev.isChoch) or (ltfStruct.newEventThisBar and ltfStruct.ev.isChoch)
+
+alertcondition(fsm.evLong,          "Alchemist Long Confirmed",        "Alchemist: bullish setup confirmed on {{ticker}}")
+alertcondition(fsm.evShort,         "Alchemist Short Confirmed",       "Alchemist: bearish setup confirmed on {{ticker}}")
+alertcondition(fsm.evLongInval,     "Alchemist Long Invalidated",      "Alchemist: bullish setup invalidated on {{ticker}}")
+alertcondition(fsm.evShortInval,    "Alchemist Short Invalidated",     "Alchemist: bearish setup invalidated on {{ticker}}")
+alertcondition(liq.newSweepThisBar, "Alchemist New Liquidity Sweep",   "Alchemist: liquidity sweep confirmed on {{ticker}}")
+alertcondition(newBOSEvent,         "Alchemist New BOS",               "Alchemist: BOS confirmed on {{ticker}}")
+alertcondition(newCHOCHEvent,       "Alchemist New CHOCH",             "Alchemist: CHOCH confirmed on {{ticker}}")
+alertcondition(fsm.evPOIActivated,  "Alchemist POI Activated",         "Alchemist: POI touched on {{ticker}}")
+alertcondition(fsm.evZoneActivated, "Alchemist Entry Zone Activated",  "Alchemist: entry zone active on {{ticker}}")
+
+f_boolStr(bool b) => b ? "true" : "false"
+
+f_jsonSignal(string eventName) =>
+    bool windowOpen = not useTradingWindow or f_inWindow(f_minuteOfDay(fsm.sigT), twStartMin, twEndMin)
+    [qtOk, qtWhyUnused] = qt.entryAllowed(fsm.sigT)
+    float idmPrice = fsm.sigBullish ? (idm.bull.valid ? idm.bull.price : 0.0) : (idm.bear.valid ? idm.bear.price : 0.0)
+    "{" +
+     "\"system\":\"Alchemist\"," +
+     "\"version\":\"" + VERSION + "\"," +
+     "\"event\":\"" + eventName + "\"," +
+     "\"setup_id\":\"" + fsm.sigSetupId + "\"," +
+     "\"ticker\":\"" + syminfo.ticker + "\"," +
+     "\"exchange\":\"" + syminfo.prefix + "\"," +
+     "\"chart_timeframe\":\"" + timeframe.period + "\"," +
+     "\"htf_timeframe\":\"" + tfHTF + "\"," +
+     "\"confirmation_timeframe\":\"" + tfConf + "\"," +
+     "\"entry_timeframe\":\"" + tfEntry + "\"," +
+     "\"signal_time\":\"" + str.format_time(fsm.sigT * 1000, "yyyy-MM-dd'T'HH:mm:ss", "UTC") + "Z\"," +
+     "\"direction\":\"" + (fsm.sigBullish ? "LONG" : "SHORT") + "\"," +
+     "\"htf_bias\":\"" + f_biasName(htfStruct.bias) + "\"," +
+     "\"poi_type\":\"" + fsm.poi.source + "\"," +
+     "\"poi_high\":" + f_fmt(fsm.poi.hi) + "," +
+     "\"poi_low\":" + f_fmt(fsm.poi.lo) + "," +
+     "\"liquidity_type\":\"" + fsm.sweep.source + "\"," +
+     "\"sweep_price\":" + f_fmt(fsm.sweep.level) + "," +
+     "\"structure_event\":\"" + (fsm.shift.isChoch ? "CHOCH" : "BOS") + "\"," +
+     "\"idm_price\":" + f_fmt(idmPrice) + "," +
+     "\"zone_type\":\"" + fsm.zone.kind + "\"," +
+     "\"zone_high\":" + f_fmt(fsm.zone.hi) + "," +
+     "\"zone_low\":" + f_fmt(fsm.zone.lo) + "," +
+     "\"entry\":" + f_fmt(fsm.sigEntry) + "," +
+     "\"stop_loss\":" + f_fmt(fsm.sigSL) + "," +
+     "\"take_profit\":" + f_fmt(fsm.sigTP) + "," +
+     "\"risk_reward\":" + str.tostring(fsm.sigRR, "#.##") + "," +
+     "\"session\":\"" + (useTradingWindow ? (windowOpen ? "WINDOW_OPEN" : "WINDOW_CLOSED") : "24H") + "\"," +
+     "\"qt_confirmed\":" + f_boolStr(useQT and qtOk) + "," +
+     "\"smt_confirmed\":" + f_boolStr(useSMT and smt.hasDivergence(fsm.sigBullish, fsm.sweep.confirmT)) + "," +
+     "\"trendline_confirmed\":" + f_boolStr(useTL and tle.pass(fsm.sigBullish, fsm.sweep.confirmT)) +
+     "}"
+
+if useJsonAlerts and fsm.evLong
+    alert(f_jsonSignal("LONG_CONFIRMED"), alert.freq_once_per_bar)
+if useJsonAlerts and fsm.evShort
+    alert(f_jsonSignal("SHORT_CONFIRMED"), alert.freq_once_per_bar)
+
+// ==================== LIVE DISPLAYS (last bar) =======================
+// Liquidity map and IDM level are a live snapshot: handles are cleared
+// and redrawn on the last bar only, so historical churn is zero.
+var array<line> liqMapLines = array.new<line>()
+var array<label> liqMapLabels = array.new<label>()
+var line idmLine = na
+var label idmLabel = na
+
+if barstate.islast
+    while liqMapLines.size() > 0
+        line.delete(liqMapLines.pop())
+    while liqMapLabels.size() > 0
+        label.delete(liqMapLabels.pop())
+    if showLiquidity and liq.levels.size() > 0
+        int shown = 0
+        for i = 0 to liq.levels.size() - 1
+            if shown >= 30
+                break
+            LiqLvl lv = liq.levels.get(i)
+            if lv.swept
+                continue
+            liqMapLines.push(line.new(lv.t * 1000, lv.price, time_close, lv.price, xloc = xloc.bar_time, color = color.new(lv.isHigh ? color.red : color.green, 65), style = line.style_dotted))
+            liqMapLabels.push(label.new(time_close, lv.price, lv.source, xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = color.new(lv.isHigh ? color.red : color.green, 30), size = size.tiny))
+            shown += 1
+    if not na(idmLine)
+        line.delete(idmLine)
+        idmLine := na
+    if not na(idmLabel)
+        label.delete(idmLabel)
+        idmLabel := na
+    if showIDM and useIDM and fsm.state >= ST_LIQUIDITY_SWEPT and fsm.state <= ST_ENTRY_READY
+        IDMLvl lvl = fsm.bullish ? idm.bull : idm.bear
+        if lvl.valid
+            idmLine := line.new(lvl.t * 1000, lvl.price, time_close, lvl.price, xloc = xloc.bar_time, color = color.new(color.yellow, 35), style = line.style_dashed)
+            idmLabel := label.new(time_close, lvl.price, "IDM " + (lvl.cleared ? "CLEARED" : "pending"), xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = color.new(color.yellow, 20), size = size.tiny)
+
+// ========================== DASHBOARD ================================
+var table dash = na
+bool chartTfOk = timeframe.in_seconds(timeframe.period) <= timeframe.in_seconds(tfEntry)
+
+f_dashPos() =>
+    dashPosS == "Top left" ? position.top_left : dashPosS == "Bottom right" ? position.bottom_right : dashPosS == "Bottom left" ? position.bottom_left : dashPosS == "Middle right" ? position.middle_right : position.top_right
+
+f_dashSize() =>
+    dashSizeS == "Tiny" ? size.tiny : dashSizeS == "Normal" ? size.normal : size.small
+
+f_dashRow(int r, string k, string v, color vcol) =>
+    table.cell(dash, 0, r, k, text_color = color.new(color.silver, 20), text_size = f_dashSize(), text_halign = text.align_left)
+    table.cell(dash, 1, r, v, text_color = vcol, text_size = f_dashSize(), text_halign = text.align_left)
+    r + 1
+
+if showDashboard and barstate.islast
+    if na(dash)
+        dash := table.new(f_dashPos(), 2, 27, bgcolor = color.new(color.black, 25), border_width = 1, border_color = color.new(color.gray, 80))
+    color cNeut = color.new(color.white, 15)
+    color cGood = color.new(color.lime, 15)
+    color cWarn = color.new(color.orange, 15)
+    color cBad  = color.new(color.red, 15)
+    int r = 0
+    r := f_dashRow(r, "Alchemist", "v" + VERSION, cNeut)
+    r := f_dashRow(r, "Symbol", syminfo.ticker + "  (" + timeframe.period + ")", cNeut)
+    r := f_dashRow(r, "HTF / Conf / Entry", tfHTF + " / " + tfConf + " / " + tfEntry, cNeut)
+    r := f_dashRow(r, "HTF bias", f_biasName(htfStruct.bias), htfStruct.bias == BIAS_BULLISH ? cGood : htfStruct.bias == BIAS_BEARISH ? cBad : cWarn)
+    int nowSecDash = entFeed.size() > 0 ? entFeed.lastT() + entFeed.tfSec : int(time / 1000)
+    bool winOpen = not useTradingWindow or f_inWindow(f_minuteOfDay(nowSecDash), twStartMin, twEndMin)
+    r := f_dashRow(r, "Session", (winOpen ? "open" : "closed") + (useAsia ? (asia.complete ? "  Asia " + f_fmt(asia.lo) + "/" + f_fmt(asia.hi) : "  Asia forming") : ""), winOpen ? cGood : cWarn)
+    r := f_dashRow(r, "State", f_stateName(fsm.state), fsm.state == ST_COOLDOWN or fsm.state == ST_SETUP_INVALIDATED ? cWarn : cNeut)
+    r := f_dashRow(r, "Direction", fsm.state == ST_IDLE ? "-" : fsm.bullish ? "LONG" : "SHORT", fsm.state == ST_IDLE ? cNeut : fsm.bullish ? cGood : cBad)
+    r := f_dashRow(r, "Setup ID", fsm.setupId == "" ? "-" : fsm.setupId, cNeut)
+    r := f_dashRow(r, "POI", poiEng.poi.active ? poiEng.poi.source + " " + (poiEng.poi.bullish ? "BUY" : "SELL") + " [" + f_fmt(poiEng.poi.lo) + ".." + f_fmt(poiEng.poi.hi) + "]" : "none", poiEng.poi.active ? cGood : cNeut)
+    r := f_dashRow(r, "POI status", poiEng.poi.active ? (poiEng.poi.touched ? "touched, hits=" + str.tostring(poiEng.poi.mitigations) : "fresh") : poiEng.poi.invalidated ? "invalidated" : "-", cNeut)
+    float liqTgt = fsm.state != ST_IDLE and entFeed.size() > 0 ? liq.nearestTarget(fsm.bullish, entFeed.lastC()) : na
+    r := f_dashRow(r, "Liquidity target", na(liqTgt) ? "-" : f_fmt(liqTgt), cNeut)
+    r := f_dashRow(r, "Sweep", fsm.sweep.valid ? fsm.sweep.source + " @" + f_fmt(fsm.sweep.level) + " ext " + f_fmt(fsm.sweep.extreme) : "-", fsm.sweep.valid ? cGood : cNeut)
+    r := f_dashRow(r, "Structure", fsm.shift.valid ? (fsm.shift.bullish ? "bull " : "bear ") + (fsm.shift.isChoch ? "CHOCH" : "BOS") + " @" + f_fmt(fsm.shift.level) : "-", fsm.shift.valid ? cGood : cNeut)
+    IDMLvl idmShow = fsm.bullish ? idm.bull : idm.bear
+    r := f_dashRow(r, "IDM", not useIDM ? "disabled" : idmShow.valid ? f_fmt(idmShow.price) + (idmShow.cleared ? " CLEARED" : " pending") : "-", idmShow.valid and idmShow.cleared ? cGood : cNeut)
+    r := f_dashRow(r, "Entry zone", fsm.zone.valid ? fsm.zone.kind + " [" + f_fmt(fsm.zone.lo) + ".." + f_fmt(fsm.zone.hi) + "]" : "-", fsm.zone.valid ? cGood : cNeut)
+    [qtOkDash, qtWhyDash] = qt.entryAllowed(nowSecDash)
+    [qDash, qCycleDash] = f_qtQuarterOf(nowSecDash)
+    r := f_dashRow(r, "QT", not useQT ? "disabled" : "Q" + str.tostring(qDash) + (qt.manipSeen ? " (manip seen)" : "") + (qtOkDash ? " ok" : " blocked"), not useQT ? cNeut : qtOkDash ? cGood : cWarn)
+    r := f_dashRow(r, "SMT", not useSMT ? "disabled" : not smtSymSet ? "no companion set" : not smt.companionOk ? "NO DATA" : (smt.bullSMT or smt.bearSMT ? "divergence seen" : "watching"), not useSMT ? cNeut : smt.companionOk ? cGood : cBad)
+    r := f_dashRow(r, "Trendline", not useTL ? "disabled" : (tle.bull.thirdTouchConfirmed or tle.bear.thirdTouchConfirmed ? "3rd touch confirmed" : "waiting"), cNeut)
+    r := f_dashRow(r, "Last signal", fsm.sigValid ? (fsm.sigBullish ? "LONG " : "SHORT ") + fsm.sigSetupId : "-", fsm.sigValid ? (fsm.sigBullish ? cGood : cBad) : cNeut)
+    r := f_dashRow(r, "Entry / SL / TP", fsm.sigValid ? f_fmt(fsm.sigEntry) + " / " + f_fmt(fsm.sigSL) + " / " + f_fmt(fsm.sigTP) : "-", cNeut)
+    r := f_dashRow(r, "Planned R", fsm.sigValid ? str.tostring(fsm.sigRR, "#.##") + "R" : "-", cNeut)
+    r := f_dashRow(r, "Last reject", fsm.lastReject + (fsm.lastRejectDetail != "" ? " — " + fsm.lastRejectDetail : ""), fsm.lastReject == "NONE" ? cNeut : cWarn)
+    r := f_dashRow(r, "Repaint protection", chartTfOk ? "OK (closed bars only)" : "DEGRADED: chart TF > entry TF", chartTfOk ? cGood : cBad)
+    if debugMode
+        r := f_dashRow(r, "Bars in state", str.tostring(fsm.barsInState), cNeut)
+        r := f_dashRow(r, "Cooldown left", str.tostring(fsm.cooldownLeft), cNeut)
+        r := f_dashRow(r, "POI touch t", fsm.poiTouchT > 0 ? str.format_time(fsm.poiTouchT * 1000, "MM-dd HH:mm", "UTC") : "-", cNeut)
+        r := f_dashRow(r, "Sweep confirm t", fsm.sweep.valid ? str.format_time(fsm.sweep.confirmT * 1000, "MM-dd HH:mm", "UTC") : "-", cNeut)
+
+// ===================== DATA-WINDOW DEBUG PLOTS =======================
+plot(debugMode ? fsm.state : na,        "FSM state",       display = display.data_window)
+plot(debugMode ? fsm.barsInState : na,  "Bars in state",   display = display.data_window)
+plot(debugMode ? fsm.cooldownLeft : na, "Cooldown left",   display = display.data_window)
+plot(debugMode ? htfStruct.bias : na,   "HTF bias",        display = display.data_window)
+plot(debugMode ? ltfStruct.bias : na,   "LTF bias",        display = display.data_window)
+plot(debugMode ? (poiEng.poi.active ? 1 : 0) : na, "POI active", display = display.data_window)
+plot(debugMode ? fsm.sigRR : na,        "Last signal RR",  display = display.data_window)
